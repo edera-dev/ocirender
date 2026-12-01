@@ -142,6 +142,15 @@ pub async fn convert(image_dir: &Path, spec: ImageSpec) -> Result<()>
 pub async fn convert_mksquashfs(image_dir, output, squashfs_binpath) -> Result<()>
 pub async fn convert_tar(image_dir, output_tar) -> Result<()>
 pub async fn convert_dir(image_dir, output_dir) -> Result<()>
+
+// Convert one layer, without merging it with the others. The output holds the
+// layer's overlayfs form: a whiteout is a character device 0/0 and an opaque
+// directory carries `trusted.overlay.opaque`, so the images of the layers of
+// one image, stacked as overlayfs lower directories (newest first), show the
+// files of the merged image. A hard link to a path outside the layer fails
+// with `Error::CrossLayerHardlink`.
+pub async fn convert_layer_squashfs(layer: LayerBlob, output, squashfs_binpath) -> Result<()>
+pub async fn convert_layer_tar(layer: LayerBlob, output_tar) -> Result<()>
 ```
 
 ### Streaming conversion
@@ -375,6 +384,17 @@ ocirender convert-squashfs --image ./my-image-dir --output my-image.squashfs \
 ocirender convert-tar --image ./my-image-dir --output my-image.tar
 ocirender convert-dir --image ./my-image-dir --output ./my-image-root
 ```
+
+### Convert each layer to its own squashfs
+
+```bash
+ocirender convert-layer-squashfs --image ./my-image-dir --output ./layers
+# Writes layer-0.squashfs (the base layer), layer-1.squashfs, and so on.
+```
+
+The command converts every layer even when one fails, and exits with an error
+if any did. A layer that holds a path below a directory that it doesn't list
+gets that directory with root ownership and mode 0755.
 
 ### Pull directly (fetch + convert in one step)
 

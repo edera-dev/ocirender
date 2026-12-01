@@ -33,6 +33,7 @@
 //! out-of-order arrival can unblock multiple waiting layers at once.
 
 use std::{
+    collections::{HashMap, HashSet},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -122,6 +123,41 @@ impl<W: Write> Write for TrackedWriter<W> {
     }
 }
 
+/// Read an entry of `blob` into its canonical header, its normalised path and
+/// a reader over its data.
+///
+/// A PAX-format sparse file stands for a plain regular file: it is returned as
+/// one, under its real path and with its holes filled back in.
+fn open_entry<'e, R: Read>(
+    blob: &LayerBlob,
+    entry: &'e mut tar::Entry<'_, R>,
+) -> Result<(CanonicalTarHeader, PathBuf, Box<dyn Read + 'e>), MergeError> {
+    let mut canonical = CanonicalTarHeader::from_entry(entry)
+        .map_err(|e| layer_error(blob, "reading entry header", e))?;
+
+    let pax_sparse = PaxSparse::detect(&canonical.pax_extensions)
+        .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
+    let raw_path = match pax_sparse.as_ref().and_then(PaxSparse::name) {
+        Some(name) => name.to_path_buf(),
+        None => entry
+            .path()
+            .map_err(|e| layer_error(blob, "reading entry path", e))?
+            .into_owned(),
+    };
+    let path = normalize_path(&raw_path);
+    let data: Box<dyn Read + 'e> = match pax_sparse {
+        Some(sparse) => {
+            sparse.rewrite_header(&mut canonical);
+            let data = sparse.expand(entry).map_err(|e| {
+                layer_error(blob, format!("expanding sparse file {}", path.display()), e)
+            })?;
+            Box::new(data)
+        }
+        None => Box::new(entry),
+    };
+    Ok((canonical, path, data))
+}
+
 /// Process a single layer blob: record whiteouts, defer hardlinks, and stream
 /// all other non-suppressed, non-duplicate entries into `output`.
 ///
@@ -143,31 +179,7 @@ fn process_layer<W: Write>(
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     for entry_result in entries {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
-        let mut canonical = CanonicalTarHeader::from_entry(&mut entry)
-            .map_err(|e| layer_error(blob, "reading entry header", e))?;
-
-        // A PAX-format sparse file stands for a plain regular file: handle it
-        // as one, under its real path and with its holes filled back in.
-        let pax_sparse = PaxSparse::detect(&canonical.pax_extensions)
-            .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
-        let raw_path = match pax_sparse.as_ref().and_then(PaxSparse::name) {
-            Some(name) => name.to_path_buf(),
-            None => entry
-                .path()
-                .map_err(|e| layer_error(blob, "reading entry path", e))?
-                .into_owned(),
-        };
-        let path = normalize_path(&raw_path);
-        let mut data: Box<dyn Read + '_> = match pax_sparse {
-            Some(sparse) => {
-                sparse.rewrite_header(&mut canonical);
-                let data = sparse.expand(&mut entry).map_err(|e| {
-                    layer_error(blob, format!("expanding sparse file {}", path.display()), e)
-                })?;
-                Box::new(data)
-            }
-            None => Box::new(&mut entry),
-        };
+        let (canonical, path, mut data) = open_entry(blob, &mut entry)?;
 
         // Skip the root directory entry (`./`, `/`, or `.`), which normalises
         // to an empty path or `.` and is meaningless in a merged tar.
@@ -279,6 +291,420 @@ fn process_layer<W: Write>(
     hardlinks.end_layer();
 
     Ok(())
+}
+
+/// The PAX record that `mksquashfs` turns into the `trusted.overlay.opaque`
+/// extended attribute, which makes overlayfs hide the lower layers' content
+/// of a directory.
+const OPAQUE_XATTR: &str = "SCHILY.xattr.trusted.overlay.opaque";
+
+/// Whether a PAX record would become an overlayfs control attribute
+/// (`trusted.overlay.*`, or `user.overlay.*` for a `userxattr` mount) in the
+/// squashfs image. `SCHILY.xattr.` carries the name as is, `LIBARCHIVE.xattr.`
+/// carries it percent-encoded.
+fn is_overlay_xattr(key: &str) -> bool {
+    let name = if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
+        name.to_string()
+    } else if let Some(name) = key.strip_prefix("LIBARCHIVE.xattr.") {
+        percent_decode(name)
+    } else {
+        return false;
+    };
+    name.starts_with("trusted.overlay.") || name.starts_with("user.overlay.")
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What a first pass over a layer finds out before any entry is written.
+#[derive(Default)]
+struct LayerScan {
+    /// Directories that the layer marks opaque with `.wh..wh..opq`, that the
+    /// layer both whites out and holds (`rm -rf x; mkdir x`), or that it holds
+    /// after a non-directory at the same path.
+    opaque: HashSet<PathBuf>,
+    /// Every non-directory path that the layer holds as content, not as a
+    /// whiteout marker.
+    present: HashSet<PathBuf>,
+    /// Every directory that the layer holds, or that holds a path of the layer.
+    dirs: HashSet<PathBuf>,
+    /// For every path that the layer holds as content, the position of its
+    /// last entry, and whether that entry is a directory. When a path occurs
+    /// more than once, the last one wins, as it does when the layer is
+    /// extracted.
+    last: HashMap<PathBuf, (usize, bool)>,
+    /// For every path that the layer holds as a non-directory, the position of
+    /// its last such entry. Such an entry removes what the layer holds under
+    /// the path before it.
+    non_dir_at: HashMap<PathBuf, usize>,
+}
+
+/// Whether `name` is a whiteout name that stands for no path: a whiteout
+/// without a name, or one under the `.wh..wh.` prefix that the OCI image
+/// specification reserves (such as the `.wh..wh.plnk` of AUFS), except for the
+/// opaque marker `.wh..wh..opq`.
+fn is_reserved_whiteout_name(name: &str) -> bool {
+    name == ".wh." || (name.starts_with(".wh..wh.") && name != ".wh..wh..opq")
+}
+
+/// Record the directories above `path` as held by the layer.
+fn add_ancestors(dirs: &mut HashSet<PathBuf>, path: &Path) {
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() || !dirs.insert(dir.to_path_buf()) {
+            break;
+        }
+        ancestor = dir.parent();
+    }
+}
+
+/// Whether the layer replaces a directory above `path` with a non-directory
+/// after `position`, which removes the entry at `path`.
+fn removed_by_later_entry(
+    non_dir_at: &HashMap<PathBuf, usize>,
+    path: &Path,
+    position: usize,
+) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|ancestor| non_dir_at.get(ancestor).is_some_and(|&at| at > position))
+}
+
+fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
+    let mut archive = open_layer(&blob.path, &blob.media_type)
+        .map_err(|e| layer_error(blob, "cannot open layer", e))?;
+    let entries = archive
+        .entries()
+        .map_err(|e| layer_error(blob, "reading tar entries", e))?;
+    let mut scan = LayerScan::default();
+    // Each marker or whiteout with the path of its own entry and its position.
+    let mut opaque_marks: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+    let mut whiteouts: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+    // Directories that the layer holds after a non-directory at the same path.
+    let mut recreated: Vec<(PathBuf, usize)> = Vec::new();
+    for (position, entry_result) in entries.enumerate() {
+        let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
+        // Same path as the second pass uses, including PAX sparse names.
+        let (canonical, path, _) = open_entry(blob, &mut entry)?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if is_reserved_whiteout_name(&file_name) {
+            continue;
+        }
+        if file_name == ".wh..wh..opq" || file_name.starts_with(".wh.") {
+            // The layer holds a path in this directory, so it holds the
+            // directory, even when it also whites it out.
+            add_ancestors(&mut scan.dirs, &path);
+        }
+        if file_name == ".wh..wh..opq" {
+            opaque_marks.push((path.clone(), parent.to_path_buf(), position));
+        } else if let Some(real_name) = file_name.strip_prefix(".wh.") {
+            whiteouts.push((path.clone(), parent.join(real_name), position));
+        } else {
+            scan.last.insert(
+                path.clone(),
+                (position, canonical.entry_type() == EntryType::Directory),
+            );
+            if canonical.entry_type() == EntryType::Directory {
+                if scan.non_dir_at.contains_key(&path) {
+                    recreated.push((path.clone(), position));
+                }
+                scan.dirs.insert(path.clone());
+            } else {
+                scan.non_dir_at.insert(path.clone(), position);
+                scan.present.insert(path.clone());
+            }
+            add_ancestors(&mut scan.dirs, &path);
+        }
+    }
+    // A whiteout next to a directory of the same layer must hide the lower
+    // layers' content of that directory, which only an opaque marker does.
+    // A marker or whiteout that a later entry of the layer removes, by
+    // replacing a directory above it with a non-directory, has no effect.
+    for (marker, dir, position) in opaque_marks {
+        if !removed_by_later_entry(&scan.non_dir_at, &marker, position) {
+            scan.opaque.insert(dir);
+        }
+    }
+    for (dir, position) in recreated {
+        if !removed_by_later_entry(&scan.non_dir_at, &dir, position) {
+            scan.opaque.insert(dir);
+        }
+    }
+    for (marker, target, position) in whiteouts {
+        if scan.dirs.contains(&target)
+            && !removed_by_later_entry(&scan.non_dir_at, &marker, position)
+        {
+            scan.opaque.insert(target);
+        }
+    }
+    Ok(scan)
+}
+
+/// Write one layer as a tar stream that overlayfs can stack, without merging
+/// it with any other layer.
+///
+/// The layer's own whiteouts become overlayfs whiteouts: `.wh.<name>` is
+/// written as a character device 0/0 named `<name>`, and `.wh..wh..opq` marks
+/// its directory with the `trusted.overlay.opaque` attribute. A whiteout for a
+/// non-directory path that the same layer also holds is dropped, because the
+/// entry itself hides the lower layers' version. A whiteout for a directory
+/// that the same layer also holds makes that directory opaque, and so does a
+/// directory that follows a non-directory at the same path. An opaque marker
+/// on the layer root is not representable and is ignored.
+///
+/// A directory that the layer does not list is not written, even when the
+/// layer holds a path below it, except for an opaque directory, which is
+/// written with root ownership, mode 0755 and the opaque attribute. Either
+/// way the image gives the directory root ownership and mode 0755. In a
+/// stack the top layer's directory metadata wins, so it replaces the metadata
+/// (such as `1777` on `/tmp`) that a lower layer gives the directory. The
+/// layers of a well-formed image list their parent directories.
+///
+/// A character device 0/0 that the layer holds is written as is. Overlayfs
+/// reads it as a whiteout, as it reads the ones that this function writes.
+///
+/// When the layer holds a path more than once, the last entry wins, and it
+/// removes the earlier entries under that path if it is not a directory.
+///
+/// A hard link must target an entry that the layer holds, or the layer fails
+/// with [`Error::CrossLayerHardlink`]. A link whose target the layer writes
+/// later is written right after it.
+///
+/// The layer is read twice, because a directory can come before the marker
+/// that makes it opaque.
+pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeError> {
+    let scan = scan_layer(blob)?;
+
+    let mut output = Builder::new(TrackedWriter::new(sink));
+    output.mode(tar::HeaderMode::Complete);
+    // Paths of the entries written so far. Whiteouts are not in it: a hard
+    // link can only target an entry that holds data.
+    let mut emitted: HashSet<PathBuf> = HashSet::new();
+    let mut whited_out: HashSet<PathBuf> = HashSet::new();
+    // Hard links whose target the layer writes later, by target path.
+    let mut deferred: HashMap<PathBuf, Vec<(CanonicalTarHeader, PathBuf)>> = HashMap::new();
+
+    let mut archive = open_layer(&blob.path, &blob.media_type)
+        .map_err(|e| layer_error(blob, "cannot open layer", e))?;
+    let entries = archive
+        .entries()
+        .map_err(|e| layer_error(blob, "reading tar entries", e))?;
+    for (position, entry_result) in entries.enumerate() {
+        let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
+        let (mut canonical, path, mut data) = open_entry(blob, &mut entry)?;
+
+        if path.as_os_str().is_empty() || path == Path::new(".") {
+            continue;
+        }
+
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = path.parent().unwrap_or(Path::new(""));
+
+        if file_name == ".wh..wh..opq" || is_reserved_whiteout_name(&file_name) {
+            continue;
+        }
+        if let Some(real_name) = file_name.strip_prefix(".wh.") {
+            let target = parent.join(real_name);
+            if !scan.present.contains(&target)
+                && !scan.dirs.contains(&target)
+                && !removed_by_later_entry(&scan.non_dir_at, &path, position)
+                && whited_out.insert(target.clone())
+            {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(EntryType::Char);
+                header.set_device_major(0).map_err(MergeError::Output)?;
+                header.set_device_minor(0).map_err(MergeError::Output)?;
+                header.set_mode(0);
+                header.set_size(0);
+                append_synthetic(&mut output, &mut header, &target, &[])?;
+            }
+            continue;
+        }
+
+        // A path that the layer holds again later is written by its last entry.
+        if scan.last.get(&path).map(|&(last, _)| last) != Some(position) {
+            continue;
+        }
+        // The layer replaces an ancestor directory of this entry with a
+        // non-directory later on, which removes the entry.
+        if removed_by_later_entry(&scan.non_dir_at, &path, position) {
+            continue;
+        }
+
+        // The output is an overlayfs layer, so an overlay control attribute
+        // that the (untrusted) layer carries, such as a redirect, would act on
+        // the mount. Only the opaque marker added below may reach the output.
+        canonical
+            .pax_extensions
+            .retain(|(k, _)| !is_overlay_xattr(k));
+
+        if canonical.entry_type() == EntryType::Link {
+            let link_target = canonical
+                .link_name()
+                .map_err(|e| layer_error(blob, "reading hard link target", e))?
+                .ok_or_else(|| {
+                    layer_error(
+                        blob,
+                        format!("hard link {} has no target", path.display()),
+                        io::Error::from(io::ErrorKind::InvalidData),
+                    )
+                })?;
+            let target_path = normalize_path(&link_target);
+            if !emitted.contains(&target_path) && scan.last.contains_key(&target_path) {
+                // The layer writes the target later: the link follows it.
+                deferred
+                    .entry(target_path)
+                    .or_default()
+                    .push((canonical, path));
+                continue;
+            }
+            if !emitted.contains(&target_path) {
+                return Err(Error::CrossLayerHardlink {
+                    index: blob.index,
+                    layer: blob.path.clone(),
+                    path,
+                    target: target_path,
+                }
+                .into());
+            }
+            if let Err(e) = canonical.write_hardlink_to_tar(&path, &target_path, &mut output) {
+                return Err(entry_write_error(&output, blob, &path, e));
+            }
+            emitted.insert(path.clone());
+            write_deferred_links(&mut output, blob, &mut deferred, &mut emitted, path)?;
+            continue;
+        }
+
+        if canonical.entry_type() == EntryType::Directory
+            && scan.opaque.contains(&path)
+            && !canonical
+                .pax_extensions
+                .iter()
+                .any(|(k, _)| k == OPAQUE_XATTR)
+        {
+            canonical
+                .pax_extensions
+                .push((OPAQUE_XATTR.to_string(), b"y".to_vec()));
+        }
+        if let Err(e) = canonical.write_to_tar(&path, &mut data, &mut output) {
+            return Err(entry_write_error(&output, blob, &path, e));
+        }
+        emitted.insert(path.clone());
+        write_deferred_links(&mut output, blob, &mut deferred, &mut emitted, path)?;
+    }
+
+    // A target that the layer holds but does not write, because a later entry
+    // removes it, leaves its links without one.
+    if let Some(link) = deferred.values().flatten().map(|(_, p)| p).min() {
+        return Err(layer_error(
+            blob,
+            format!(
+                "hard link {} targets a path that the layer does not write",
+                link.display()
+            ),
+            io::Error::from(io::ErrorKind::InvalidData),
+        ));
+    }
+
+    // An opaque directory that the layer holds no entry for still has to carry
+    // the attribute.
+    let mut missing: Vec<&PathBuf> = scan.opaque.difference(&emitted).collect();
+    missing.sort();
+    for dir in missing {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        output
+            .append_pax_extensions([(OPAQUE_XATTR, b"y".as_slice())])
+            .map_err(MergeError::Output)?;
+        append_synthetic(&mut output, &mut header, dir, &[])?;
+    }
+
+    output.finish().map_err(MergeError::Output)?;
+    output
+        .into_inner()
+        .and_then(|mut sink| sink.flush())
+        .map_err(MergeError::Output)
+}
+
+/// Write the hard links that wait for `written`, and then those that wait for
+/// the links just written.
+fn write_deferred_links<W: Write>(
+    output: &mut Builder<TrackedWriter<W>>,
+    blob: &LayerBlob,
+    deferred: &mut HashMap<PathBuf, Vec<(CanonicalTarHeader, PathBuf)>>,
+    emitted: &mut HashSet<PathBuf>,
+    written: PathBuf,
+) -> Result<(), MergeError> {
+    let mut ready = vec![written];
+    while let Some(target) = ready.pop() {
+        for (canonical, path) in deferred.remove(&target).unwrap_or_default() {
+            if let Err(e) = canonical.write_hardlink_to_tar(&path, &target, output) {
+                return Err(entry_write_error(output, blob, &path, e));
+            }
+            emitted.insert(path.clone());
+            ready.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Append an entry that no layer entry stands for, with root ownership.
+fn append_synthetic<W: Write>(
+    output: &mut Builder<TrackedWriter<W>>,
+    header: &mut tar::Header,
+    path: &Path,
+    data: &[u8],
+) -> Result<(), MergeError> {
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    output
+        .append_data(header, path, data)
+        .map_err(MergeError::Output)
+}
+
+/// Tell a failure of the sink from a failure of the entry (see
+/// [`TrackedWriter`]).
+fn entry_write_error<W: Write>(
+    output: &Builder<TrackedWriter<W>>,
+    blob: &LayerBlob,
+    path: &Path,
+    e: io::Error,
+) -> MergeError {
+    if output.get_ref().failed {
+        MergeError::Output(e)
+    } else {
+        layer_error(blob, format!("cannot emit {}", path.display()), e)
+    }
 }
 
 /// Emit all deferred promotions and hardlinks into `output`.

@@ -17,7 +17,8 @@ use std::{
 use crate::{
     LayerItem, PackerProgress,
     error::{Error, Result},
-    overlay::{MergeError, merge_layers_into_streaming},
+    image::LayerBlob,
+    overlay::{MergeError, merge_layers_into_streaming, write_layer_tar},
 };
 
 /// Stream the merged OCI layers into a squashfs image at `output`, emitting
@@ -62,8 +63,37 @@ pub fn write_squashfs_with_progress(
     let merge_result =
         merge_layers_into_streaming(receiver, total_layers, stdin, progress_tx.as_ref());
 
-    // Always wait for mksquashfs to exit — even on merge failure — so we
-    // don't leave a zombie process or an open pipe handle behind.
+    finish_mksquashfs(child, merge_result, output)
+}
+
+/// Stream one layer, converted by [`write_layer_tar`], into a squashfs image
+/// at `output`. Failures are reported as in [`write_squashfs_with_progress`].
+pub fn write_layer_squashfs(
+    blob: &LayerBlob,
+    output: &Path,
+    squashfs_binpath: Option<&Path>,
+) -> Result<()> {
+    if output.exists() {
+        std::fs::remove_file(output).map_err(|e| Error::output(output, e))?;
+    }
+
+    let mut child = spawn_mksquashfs(output, squashfs_binpath)?;
+    let stdin = child
+        .stdin
+        .take()
+        .expect("mksquashfs is spawned with piped stdin");
+
+    let merge_result = write_layer_tar(blob, stdin);
+    finish_mksquashfs(child, merge_result, output)
+}
+
+/// Wait for `child` to exit, even when the merge failed, so no zombie process
+/// or open pipe handle is left behind, and report the failure that matters.
+fn finish_mksquashfs(
+    child: Child,
+    merge_result: std::result::Result<(), MergeError>,
+    output: &Path,
+) -> Result<()> {
     let exit = child
         .wait_with_output()
         .map_err(|e| Error::output(output, e))?;
