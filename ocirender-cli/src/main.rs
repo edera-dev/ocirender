@@ -73,6 +73,27 @@ enum Commands {
         mksquashfs: Option<PathBuf>,
     },
 
+    /// Convert each layer of an OCI image directory to its own squashfs image,
+    /// without merging the layers.
+    ///
+    /// The images hold the overlayfs form of their layers, so stacking them as
+    /// the lower directories of an overlayfs, newest first, shows the files of
+    /// the merged image. Every layer is converted even when one fails, and the
+    /// command exits with an error if any did. A layer with a hard link to a
+    /// path outside the layer fails.
+    ConvertLayerSquashfs {
+        /// Path to the extracted OCI image directory.
+        #[arg(short, long)]
+        image: PathBuf,
+        /// Output directory. It receives layer-<index>.squashfs, index 0 being
+        /// the base layer.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Path to the mksquashfs binary. If not set, resolved from PATH.
+        #[arg(long)]
+        mksquashfs: Option<PathBuf>,
+    },
+
     /// Convert an OCI image directory to a tar file.
     ConvertTar {
         /// Path to the extracted OCI image directory.
@@ -220,6 +241,35 @@ async fn main() -> Result<()> {
             println!("Converting {} → {}", image.display(), output.display());
             ocirender::convert_mksquashfs(&image, &output, mksquashfs.as_deref()).await?;
             println!("Done: {}", output.display());
+        }
+
+        Commands::ConvertLayerSquashfs {
+            image,
+            output,
+            mksquashfs,
+        } => {
+            let manifest = ocirender::image::load_manifest(&image)?;
+            let layers = ocirender::image::resolve_layers(&image, &manifest)?;
+            std::fs::create_dir_all(&output)
+                .with_context(|| format!("creating {}", output.display()))?;
+            let total = layers.len();
+            let mut failed = 0;
+            for layer in layers {
+                let index = layer.index;
+                let target = output.join(format!("layer-{index}.squashfs"));
+                match ocirender::convert_layer_squashfs(layer, &target, mksquashfs.as_deref()).await
+                {
+                    Ok(()) => println!("layer {index}: {}", target.display()),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("layer {index}: failed: {e}");
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} of {total} layers failed");
+            }
+            println!("Done: {total} layers in {}", output.display());
         }
 
         Commands::ConvertTar { image, output } => {
