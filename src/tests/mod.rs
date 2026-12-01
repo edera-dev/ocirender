@@ -6,6 +6,7 @@ mod errors;
 mod helpers;
 mod image;
 mod integration;
+mod per_layer;
 mod regression;
 mod squashfs;
 mod streaming;

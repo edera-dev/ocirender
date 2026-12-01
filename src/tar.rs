@@ -11,7 +11,8 @@ use std::{path::Path, sync::mpsc};
 use crate::{
     LayerItem, PackerProgress,
     error::{Error, Result},
-    overlay::merge_layers_into_streaming,
+    image::LayerBlob,
+    overlay::{merge_layers_into_streaming, write_layer_tar},
 };
 
 /// Stream the merged OCI layers into a plain tar file at `output`, emitting
@@ -29,6 +30,20 @@ pub fn write_tar_with_progress(
 
     let result = merge_layers_into_streaming(receiver, total_layers, file, progress_tx.as_ref())
         .map_err(|e| e.into_error(output));
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+
+    result
+}
+
+/// Write one layer, converted by [`write_layer_tar`], into a tar file at
+/// `output`. On error the partially written file is removed.
+pub fn write_layer_tar_file(blob: &LayerBlob, output: &Path) -> Result<()> {
+    let file = std::fs::File::create(output).map_err(|e| Error::output(output, e))?;
+
+    let result = write_layer_tar(blob, file).map_err(|e| e.into_error(output));
 
     if result.is_err() {
         let _ = std::fs::remove_file(output);

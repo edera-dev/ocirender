@@ -50,6 +50,24 @@ pub enum Error {
         source: Option<BoxError>,
     },
 
+    /// A layer holds a hard link whose target is not in the same layer, so a
+    /// per-layer image cannot hold it: a hard link must point at an inode of
+    /// the same filesystem image.
+    #[error(
+        "layer {index} ({}): hard link {} targets {}, which is not in the layer",
+        layer.display(), path.display(), target.display()
+    )]
+    CrossLayerHardlink {
+        /// The layer's position in the image, 0 being the base layer.
+        index: usize,
+        /// The layer blob.
+        layer: PathBuf,
+        /// The path of the hard link.
+        path: PathBuf,
+        /// The path the hard link points at.
+        target: PathBuf,
+    },
+
     /// The caller reported that it could not deliver a layer, through
     /// [`StreamingPacker::notify_error`](crate::StreamingPacker::notify_error)
     /// or an `Err` in a layer stream. The source is the caller's own error.
