@@ -394,7 +394,9 @@ ocirender convert-layer-squashfs --image ./my-image-dir --output ./layers
 
 The command converts every layer even when one fails, and exits with an error
 if any did. A layer that holds a path below a directory that it doesn't list
-gets that directory with root ownership and mode 0755.
+gets that directory with root ownership and mode 0755. An opaque marker on the
+root of a layer has no effect, so the files of the lower layers show through
+when the images are stacked.
 
 ### Pull directly (fetch + convert in one step)
 
