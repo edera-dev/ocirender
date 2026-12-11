@@ -305,6 +305,41 @@ pub async fn convert_dir(image_dir: &Path, output_dir: &Path) -> Result<()> {
     .await
 }
 
+// ── Per-layer conversion ──────────────────────────────────────────────────────
+
+/// Convert one layer into its own squashfs image, without merging it with the
+/// other layers of its image.
+///
+/// The image holds the layer's overlayfs form: a deletion is a character device
+/// 0/0 and an opaque directory carries `trusted.overlay.opaque`, so the images
+/// of the layers of one image, mounted as the `lowerdir` of an overlayfs from
+/// the newest to the oldest, show the same files as the merged image does.
+///
+/// A layer with a hard link to a path outside the layer fails with
+/// [`Error::CrossLayerHardlink`].
+pub async fn convert_layer_squashfs(
+    layer: LayerBlob,
+    output_squashfs: &Path,
+    squashfs_binpath: Option<&Path>,
+) -> Result<()> {
+    let output = output_squashfs.to_path_buf();
+    let binpath = squashfs_binpath.map(Path::to_path_buf);
+    join(tokio::task::spawn_blocking(move || {
+        squashfs::write_layer_squashfs(&layer, &output, binpath.as_deref())
+    }))
+    .await
+}
+
+/// Convert one layer into its own tar file, in the form that
+/// [`convert_layer_squashfs`] gives its squashfs image.
+pub async fn convert_layer_tar(layer: LayerBlob, output_tar: &Path) -> Result<()> {
+    let output = output_tar.to_path_buf();
+    join(tokio::task::spawn_blocking(move || {
+        tar::write_layer_tar_file(&layer, &output)
+    }))
+    .await
+}
+
 // ── Streaming conversion ──────────────────────────────────────────────────────
 
 /// Convert an image whose layers arrive as a stream into the format and

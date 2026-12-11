@@ -452,6 +452,35 @@ fn e2e_go_archive_tar_layer_squashfs() {
     );
 }
 
+/// `convert-layer-squashfs` writes `layer-<index>.squashfs` per layer, keeps
+/// going past a layer with a hard link out of it (layer 3 of the fixture), and
+/// exits with an error that names the count.
+#[test]
+fn e2e_convert_layer_squashfs_reports_failed_layers() {
+    let fx = get_fixtures_basic();
+    let work = TempDir::new().unwrap();
+    let out_dir = work.path().join("layers");
+    let out = ocirender()
+        .arg("convert-layer-squashfs")
+        .arg("--image")
+        .arg(&fx.oci_layout)
+        .arg("--output")
+        .arg(&out_dir)
+        .output()
+        .expect("spawning ocirender");
+    assert!(!out.status.success(), "a failed layer must fail the run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("layer 3: failed"), "stderr:\n{stderr}");
+    assert!(stderr.contains("1 of 5 layers failed"), "stderr:\n{stderr}");
+    for i in [0, 1, 2, 4] {
+        assert!(
+            out_dir.join(format!("layer-{i}.squashfs")).is_file(),
+            "layer {i}"
+        );
+    }
+    assert!(!out_dir.join("layer-3.squashfs").exists());
+}
+
 /// An old-GNU sparse file must pack into squashfs with its holes intact, and
 /// without desynchronising the tar stream for the entries after it (which
 /// made mksquashfs reject the whole image as truncated or corrupted).
