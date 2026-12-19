@@ -7,7 +7,7 @@ use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, sync::mpsc};
 
 use tempfile::TempDir;
 
-use super::helpers::{LayerBuilder, blob, error_chain};
+use super::helpers::{LayerBuilder, blob, error_chain, layer_with_headers, pax_record};
 use crate::{Error, LayerBlob, LayerItem};
 
 /// A channel already holding `layers`, as the sinks take them.
@@ -105,6 +105,34 @@ fn corrupt_layer_is_a_layer_error_for_every_sink() {
         0,
         "squashfs",
     );
+}
+
+#[test]
+fn a_header_entry_is_a_layer_error_for_the_merged_sinks_too() {
+    let evil_path = pax_record("path", "renamed/by/x");
+    let hide = pax_record("size", "0");
+    let overlay = pax_record("SCHILY.xattr.trusted.overlay.redirect", "/lower");
+    for (what, header) in [
+        ("an X header that renames the next entry", (b'X', evil_path)),
+        ("an X header that resizes the next entry", (b'X', hide)),
+        ("a global header", (b'g', overlay)),
+    ] {
+        let work = TempDir::new().unwrap();
+        let (rx, total) = channel(vec![layer_with_headers(std::slice::from_ref(&header))]);
+        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
+            .expect_err(what);
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "tar, {what}: expected a layer error; got {err:?}"
+        );
+        let (rx, total) = channel(vec![layer_with_headers(std::slice::from_ref(&header))]);
+        let err = crate::dir::write_dir_with_progress(rx, total, &work.path().join("o"), None)
+            .expect_err(what);
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "dir, {what}: expected a layer error; got {err:?}"
+        );
+    }
 }
 
 #[test]
