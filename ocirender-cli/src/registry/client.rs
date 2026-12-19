@@ -71,6 +71,19 @@ struct RawEnvelope {
     layers: Vec<RawDescriptor>,
 }
 
+/// Describe each layer of a manifest to the packer, under the default size limit.
+fn layer_metas(layers: &[RawDescriptor]) -> Vec<LayerMeta> {
+    layers
+        .iter()
+        .enumerate()
+        .map(|(index, l)| LayerMeta {
+            index,
+            media_type: l.media_type.clone(),
+            max_decompressed_bytes: Some(ocirender::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES),
+        })
+        .collect()
+}
+
 #[derive(Deserialize, Clone)]
 struct RawDescriptor {
     #[serde(rename = "mediaType", default)]
@@ -661,15 +674,7 @@ impl RegistryClient {
         }
 
         let total = envelope.layers.len();
-        let layer_metas: Vec<LayerMeta> = envelope
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| LayerMeta {
-                index: idx,
-                media_type: l.media_type.clone(),
-            })
-            .collect();
+        let layer_metas = layer_metas(&envelope.layers);
 
         let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
 
@@ -912,4 +917,23 @@ fn pack_style() -> ProgressStyle {
     )
     .unwrap()
     .progress_chars("█▉▊▋▌▍▎▏  ")
+}
+
+#[cfg(test)]
+mod layer_meta_tests {
+    use super::*;
+
+    #[test]
+    fn layers_are_packed_under_the_default_size_limit() {
+        let layers: Vec<RawDescriptor> = serde_json::from_str(
+            r#"[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"sha256:aa","size":1}]"#,
+        )
+        .unwrap();
+        let metas = layer_metas(&layers);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(
+            metas[0].max_decompressed_bytes,
+            Some(ocirender::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES)
+        );
+    }
 }

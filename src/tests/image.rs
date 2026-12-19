@@ -561,6 +561,12 @@ fn load_manifest_bare_oci_manifest() {
     let blobs = dir.path().join("blobs").join("sha256");
     assert_eq!(layers.len(), 2);
     assert_eq!(layers[0].path, blobs.join(sha256_hex(&gzip_layer)));
+    assert!(
+        layers
+            .iter()
+            .all(|l| l.max_decompressed_bytes == Some(crate::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES)),
+        "an image directory is converted under the default limit"
+    );
     assert_eq!(
         layers[0].media_type,
         "application/vnd.oci.image.layer.v1.tar+gzip"

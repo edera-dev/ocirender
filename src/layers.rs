@@ -9,6 +9,10 @@ use std::{
     fs::File,
     io::{self, BufReader, Read},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tar::Archive;
 
@@ -18,6 +22,66 @@ use tar::Archive;
 /// Read>` so that all callers can work with a single archive type regardless
 /// of the layer's compression format.
 pub type DynArchive = Archive<Box<dyn Read + Send + 'static>>;
+
+/// The decompressed size that the command-line tool and the conversion of an image directory
+/// allow one layer, 64 GiB. A layer is untrusted input, and a few kilobytes of compressed data
+/// can expand to more than any disk holds.
+pub const DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// The bytes a layer may still produce. Clones share one count.
+///
+/// The decompressed tar stream and the zeros that fill the holes of a sparse file both draw on
+/// it, so a sparse file cannot grow past the limit that the stream alone is held to.
+#[derive(Clone)]
+pub struct ByteBudget {
+    remaining: Arc<AtomicU64>,
+    limit: u64,
+}
+
+impl ByteBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            remaining: Arc::new(AtomicU64::new(limit)),
+            limit,
+        }
+    }
+
+    /// Take `bytes` from the budget, or fail once the layer has produced more than its limit.
+    pub fn charge(&self, bytes: u64) -> io::Result<()> {
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
+        loop {
+            let Some(left) = remaining.checked_sub(bytes) else {
+                return Err(io::Error::other(format!(
+                    "the layer expands past the limit of {} bytes",
+                    self.limit
+                )));
+            };
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                left,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(current) => remaining = current,
+            }
+        }
+    }
+}
+
+/// A reader that charges what it reads to a budget.
+struct LimitedReader<R> {
+    inner: R,
+    budget: ByteBudget,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.budget.charge(read as u64)?;
+        Ok(read)
+    }
+}
 
 /// Open a layer blob at `path` and return a decompressed tar archive.
 ///
@@ -31,9 +95,17 @@ pub type DynArchive = Archive<Box<dyn Read + Send + 'static>>;
 /// enabled, matching the settings expected by the merge pipeline and the
 /// directory output sink.
 ///
+/// With `max_decompressed_bytes` set, reading fails once the decompressed tar stream passes
+/// that many bytes. The returned budget also counts the zeros of the holes of a sparse file,
+/// which the caller charges as it expands them.
+///
 /// Returns an error if the blob cannot be opened or if `media_type` is not
 /// a recognised format (an `Unsupported` error naming the media type).
-pub fn open_layer(path: &Path, media_type: &str) -> io::Result<DynArchive> {
+pub fn open_layer(
+    path: &Path,
+    media_type: &str,
+    max_decompressed_bytes: Option<u64>,
+) -> io::Result<(DynArchive, ByteBudget)> {
     let file = File::open(path)?;
     // BufReader amortises the many small reads the tar parser makes against
     // the underlying file descriptor.
@@ -53,9 +125,17 @@ pub fn open_layer(path: &Path, media_type: &str) -> io::Result<DynArchive> {
             ));
         }
     };
+    let budget = ByteBudget::new(max_decompressed_bytes.unwrap_or(u64::MAX));
+    let reader: Box<dyn Read + Send + 'static> = match max_decompressed_bytes {
+        Some(_) => Box::new(LimitedReader {
+            inner: reader,
+            budget: budget.clone(),
+        }),
+        None => reader,
+    };
     let mut archive = Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);
     archive.set_unpack_xattrs(true);
-    Ok(archive)
+    Ok((archive, budget))
 }
