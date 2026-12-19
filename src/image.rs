@@ -67,6 +67,9 @@ pub struct LayerBlob {
     /// Zero-based position of this layer in the manifest's layer list.
     /// Layer 0 is the oldest (base) layer; the highest index is the newest.
     pub index: usize,
+    /// The most bytes the decompressed layer may hold. Reading the layer fails once it has
+    /// more. `None` sets no limit.
+    pub max_decompressed_bytes: Option<u64>,
 }
 
 const MEDIA_TYPE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -316,6 +319,7 @@ pub fn resolve_layers(image_dir: &Path, manifest: &OciManifest) -> Result<Vec<La
                 path,
                 media_type,
                 index: i,
+                max_decompressed_bytes: Some(crate::layers::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES),
             })
         })
         .collect()

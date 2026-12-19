@@ -51,6 +51,7 @@ mod tests;
 pub use error::{BoxError, Error, Result};
 use futures_core::Stream;
 pub use image::LayerBlob;
+pub use layers::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES;
 
 /// One layer delivered to the merge, or the caller's failure to deliver one.
 pub(crate) type LayerItem = Result<LayerBlob, BoxError>;
@@ -129,6 +130,9 @@ pub struct LayerMeta {
     /// decompressor. For example,
     /// `application/vnd.oci.image.layer.v1.tar+gzip`.
     pub media_type: String,
+    /// The most bytes the decompressed layer may hold. The conversion fails with a layer
+    /// error once the layer has more. `None` sets no limit.
+    pub max_decompressed_bytes: Option<u64>,
 }
 
 // ── internal helpers ──────────────────────────────────────────────────────────
@@ -527,6 +531,7 @@ impl StreamingPacker {
                 path,
                 media_type: meta.media_type.clone(),
                 index,
+                max_decompressed_bytes: meta.max_decompressed_bytes,
             }))
             .await
             .map_err(|_| Error::PackerStopped)
