@@ -44,7 +44,7 @@ use crate::{
     canonical::CanonicalTarHeader,
     error::Error,
     image::LayerBlob,
-    layers::open_layer,
+    layers::{ByteBudget, open_layer},
     sparse::PaxSparse,
     tracker::{EmittedPathTracker, HardLinkTracker, WhiteoutTracker},
 };
@@ -131,9 +131,28 @@ impl<W: Write> Write for TrackedWriter<W> {
 fn open_entry<'e, R: Read>(
     blob: &LayerBlob,
     entry: &'e mut tar::Entry<'_, R>,
+    budget: &ByteBudget,
 ) -> Result<(CanonicalTarHeader, PathBuf, Box<dyn Read + 'e>), MergeError> {
     let mut canonical = CanonicalTarHeader::from_entry(entry)
         .map_err(|e| layer_error(blob, "reading entry header", e))?;
+
+    // The tar crate fills the holes of an old-GNU sparse file with zeros of its own, which the
+    // limited reader never sees. The crate takes the stored size from a PAX `size` record when
+    // there is one, so a header field alone can hide the holes. The smaller of the two never
+    // charges fewer holes than the entry has.
+    if entry.header().entry_type() == tar::EntryType::GNUSparse {
+        let header_size = entry.header().entry_size().unwrap_or(0);
+        let stored = canonical
+            .pax_extensions
+            .iter()
+            .find(|(k, _)| k == "size")
+            .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
+            .map_or(header_size, |pax_size| pax_size.min(header_size));
+        let holes = entry.size().saturating_sub(stored);
+        budget
+            .charge(holes)
+            .map_err(|e| layer_error(blob, "expanding an old-GNU sparse file", e))?;
+    }
 
     let pax_sparse = PaxSparse::detect(&canonical.pax_extensions)
         .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
@@ -148,7 +167,7 @@ fn open_entry<'e, R: Read>(
     let data: Box<dyn Read + 'e> = match pax_sparse {
         Some(sparse) => {
             sparse.rewrite_header(&mut canonical);
-            let data = sparse.expand(entry).map_err(|e| {
+            let data = sparse.expand(entry, budget.clone()).map_err(|e| {
                 layer_error(blob, format!("expanding sparse file {}", path.display()), e)
             })?;
             Box::new(data)
@@ -171,15 +190,16 @@ fn process_layer<W: Write>(
     hardlinks: &mut HardLinkTracker,
     output: &mut Builder<TrackedWriter<W>>,
 ) -> Result<(), MergeError> {
-    let mut archive = open_layer(&blob.path, &blob.media_type)
-        .map_err(|e| layer_error(blob, "cannot open layer", e))?;
+    let (mut archive, budget) =
+        open_layer(&blob.path, &blob.media_type, blob.max_decompressed_bytes)
+            .map_err(|e| layer_error(blob, "cannot open layer", e))?;
 
     let entries = archive
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     for entry_result in entries {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
-        let (canonical, path, mut data) = open_entry(blob, &mut entry)?;
+        let (canonical, path, mut data) = open_entry(blob, &mut entry, &budget)?;
 
         // Skip the root directory entry (`./`, `/`, or `.`), which normalises
         // to an empty path or `.` and is meaningless in a merged tar.
@@ -388,8 +408,9 @@ fn removed_by_later_entry(
 }
 
 fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
-    let mut archive = open_layer(&blob.path, &blob.media_type)
-        .map_err(|e| layer_error(blob, "cannot open layer", e))?;
+    let (mut archive, budget) =
+        open_layer(&blob.path, &blob.media_type, blob.max_decompressed_bytes)
+            .map_err(|e| layer_error(blob, "cannot open layer", e))?;
     let entries = archive
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
@@ -402,7 +423,7 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
     for (position, entry_result) in entries.enumerate() {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         // Same path as the second pass uses, including PAX sparse names.
-        let (canonical, path, _) = open_entry(blob, &mut entry)?;
+        let (canonical, path, _) = open_entry(blob, &mut entry, &budget)?;
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -505,14 +526,15 @@ pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeE
     // Hard links whose target the layer writes later, by target path.
     let mut deferred: HashMap<PathBuf, Vec<(CanonicalTarHeader, PathBuf)>> = HashMap::new();
 
-    let mut archive = open_layer(&blob.path, &blob.media_type)
-        .map_err(|e| layer_error(blob, "cannot open layer", e))?;
+    let (mut archive, budget) =
+        open_layer(&blob.path, &blob.media_type, blob.max_decompressed_bytes)
+            .map_err(|e| layer_error(blob, "cannot open layer", e))?;
     let entries = archive
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     for (position, entry_result) in entries.enumerate() {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
-        let (mut canonical, path, mut data) = open_entry(blob, &mut entry)?;
+        let (mut canonical, path, mut data) = open_entry(blob, &mut entry, &budget)?;
 
         if path.as_os_str().is_empty() || path == Path::new(".") {
             continue;

@@ -246,6 +246,36 @@ impl LayerBuilder {
         self
     }
 
+    /// Add an old-GNU sparse file whose stored size is only in a PAX `size` record, while the
+    /// header's size field says `real_size`. The tar crate trusts the record.
+    pub fn add_gnu_sparse_with_pax_size(
+        mut self,
+        path: &str,
+        chunk: (u64, &[u8]),
+        real_size: u64,
+    ) -> Self {
+        let mut hdr = Header::new_gnu();
+        hdr.set_path(path).unwrap();
+        hdr.set_entry_type(EntryType::GNUSparse);
+        hdr.set_mode(0o644);
+        hdr.set_mtime(0);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_size(real_size);
+        let gnu = hdr.as_gnu_mut().unwrap();
+        gnu.sparse[0].offset = octal12(chunk.0);
+        gnu.sparse[0].numbytes = octal12(chunk.1.len() as u64);
+        gnu.realsize = octal12(real_size);
+        hdr.set_cksum();
+        self.inner
+            .append_pax_extensions([("size", chunk.1.len().to_string().as_bytes())])
+            .unwrap();
+        self.inner
+            .append(&hdr, Cursor::new(chunk.1.to_vec()))
+            .unwrap();
+        self
+    }
+
     /// Add a PAX-format sparse file in GNU tar's sparse format `version`
     /// (`"0.0"`, `"0.1"` or `"1.0"`), as `tar --format=posix --sparse
     /// --sparse-version=<version>` writes it: only the `chunks` are stored,
@@ -376,6 +406,7 @@ pub fn blob(bytes: Vec<u8>, index: usize) -> LayerBlob {
         path,
         media_type: "application/vnd.oci.image.layer.v1.tar".into(),
         index,
+        max_decompressed_bytes: None,
     }
 }
 

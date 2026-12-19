@@ -321,7 +321,7 @@ fn write_to_tar_drops_owner_names() {
 #[test]
 fn open_layer_unsupported_media_type_returns_error() {
     let f = NamedTempFile::new().unwrap();
-    let result = crate::layers::open_layer(f.path(), "application/vnd.edera.custom+lz4");
+    let result = crate::layers::open_layer(f.path(), "application/vnd.edera.custom+lz4", None);
     assert!(
         result.is_err(),
         "unsupported media type must return an error"
@@ -341,6 +341,6 @@ fn open_layer_unsupported_media_type_returns_error() {
 #[test]
 fn open_layer_empty_media_type_returns_error() {
     let f = NamedTempFile::new().unwrap();
-    let result = crate::layers::open_layer(f.path(), "");
+    let result = crate::layers::open_layer(f.path(), "", None);
     assert!(result.is_err(), "empty media type must return an error");
 }

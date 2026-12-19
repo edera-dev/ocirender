@@ -202,6 +202,12 @@ enum Commands {
     },
 }
 
+/// The line that reports a layer that failed to convert. It includes the causes of the error,
+/// because the limit that a layer went past is named only there.
+fn layer_failure(index: usize, err: ocirender::Error) -> String {
+    format!("layer {index}: failed: {:#}", anyhow::Error::from(err))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -264,7 +270,7 @@ async fn main() -> Result<()> {
                     Ok(()) => println!("layer {index}: {}", target.display()),
                     Err(e) => {
                         failed += 1;
-                        eprintln!("layer {index}: failed: {e}");
+                        eprintln!("{}", layer_failure(index, e));
                     }
                 }
             }
@@ -389,4 +395,25 @@ fn parse_platform(s: &str) -> Result<(String, String)> {
         anyhow::anyhow!("--platform must be in os/arch format (e.g. linux/amd64); got {s:?}")
     })?;
     Ok((os, arch.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_layer_is_reported_with_its_causes() {
+        let err = ocirender::Error::Layer {
+            index: 3,
+            path: "blob".into(),
+            message: "reading tar entry".into(),
+            source: Some("the layer expands past the limit of 65536 bytes".into()),
+        };
+        let line = layer_failure(3, err);
+        assert!(line.starts_with("layer 3: failed: layer 3 (blob): reading tar entry"));
+        assert!(
+            line.ends_with("the layer expands past the limit of 65536 bytes"),
+            "{line}"
+        );
+    }
 }
