@@ -530,3 +530,38 @@ pub fn entry_type_in_tar(tar_bytes: &[u8], path: &str) -> Option<tar::EntryType>
     }
     None
 }
+
+/// A PAX record in the `key=value` form, with its length prefix.
+pub fn pax_record(key: &str, value: &str) -> Vec<u8> {
+    let body = format!(" {key}={value}\n");
+    let mut len = body.len() + 1;
+    loop {
+        let record = format!("{len}{body}");
+        if record.len() == len {
+            return record.into_bytes();
+        }
+        len = record.len();
+    }
+}
+
+/// A layer of an extended header, in the given order, and then a directory.
+pub fn layer_with_headers(headers: &[(u8, Vec<u8>)]) -> LayerBlob {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (typeflag, data) in headers {
+        let mut header = tar::Header::new_ustar();
+        header.set_path("header").unwrap();
+        header.set_entry_type(EntryType::new(*typeflag));
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, data.as_slice()).unwrap();
+    }
+    let mut dir = tar::Header::new_ustar();
+    dir.set_path("dir/").unwrap();
+    dir.set_entry_type(EntryType::Directory);
+    dir.set_size(0);
+    dir.set_mode(0o755);
+    dir.set_cksum();
+    builder.append(&dir, std::io::empty()).unwrap();
+    blob(builder.into_inner().unwrap(), 0)
+}
