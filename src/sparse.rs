@@ -20,6 +20,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::canonical::CanonicalTarHeader;
+use crate::layers::ByteBudget;
 
 /// A PAX-format sparse entry, as described by its `GNU.sparse.*` records.
 #[derive(Debug)]
@@ -132,7 +133,7 @@ impl PaxSparse {
     /// Wrap `data`, the entry's stored bytes, in a reader that yields the
     /// file's full contents. For format 1.0 this first reads the map off the
     /// front of `data`.
-    pub fn expand<R: Read>(self, mut data: R) -> io::Result<SparseReader<R>> {
+    pub fn expand<R: Read>(self, mut data: R, budget: ByteBudget) -> io::Result<SparseReader<R>> {
         let chunks = match self.map {
             MapSource::Records(chunks) => chunks,
             MapSource::InData => read_data_map(&mut data)?,
@@ -156,6 +157,7 @@ impl PaxSparse {
             chunk: None,
             pos: 0,
             real_size: self.real_size,
+            budget,
         })
     }
 }
@@ -215,15 +217,17 @@ pub struct SparseReader<R> {
     chunk: Option<(u64, u64)>,
     pos: u64,
     real_size: u64,
+    budget: ByteBudget,
 }
 
 impl<R> SparseReader<R> {
-    /// Fill the front of `buf` with zeros up to offset `until`.
-    fn hole(&mut self, buf: &mut [u8], until: u64) -> usize {
+    /// Fill the front of `buf` with zeros up to offset `until`, charging them to the budget.
+    fn hole(&mut self, buf: &mut [u8], until: u64) -> io::Result<usize> {
         let n = (until - self.pos).min(buf.len() as u64) as usize;
+        self.budget.charge(n as u64)?;
         buf[..n].fill(0);
         self.pos += n as u64;
-        n
+        Ok(n)
     }
 }
 
@@ -237,7 +241,7 @@ impl<R: Read> Read for SparseReader<R> {
                 self.chunk = self.chunks.next();
             }
             match self.chunk {
-                Some((offset, _)) if self.pos < offset => return Ok(self.hole(buf, offset)),
+                Some((offset, _)) if self.pos < offset => return self.hole(buf, offset),
                 Some((_, 0)) => self.chunk = None,
                 Some((offset, left)) => {
                     let want = left.min(buf.len() as u64) as usize;
@@ -252,7 +256,7 @@ impl<R: Read> Read for SparseReader<R> {
                     self.chunk = Some((offset + n as u64, left - n as u64));
                     return Ok(n);
                 }
-                None => return Ok(self.hole(buf, self.real_size)),
+                None => return self.hole(buf, self.real_size),
             }
         }
     }

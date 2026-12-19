@@ -100,6 +100,7 @@ fn layer_metas(count: usize) -> Vec<LayerMeta> {
         .map(|i| LayerMeta {
             index: i,
             media_type: "application/vnd.oci.image.layer.v1.tar".into(),
+            max_decompressed_bytes: None,
         })
         .collect()
 }
@@ -641,4 +642,31 @@ async fn streaming_packer_out_of_bounds_index_returns_error() {
         ),
         "out-of-bounds index must be an error; got {result:?}"
     );
+}
+
+#[tokio::test]
+async fn streaming_packer_applies_the_limit_of_a_layer_meta() {
+    let layer = helpers::LayerBuilder::new()
+        .add_file("big.bin", &vec![0u8; 1024 * 1024], 0o644)
+        .finish();
+    let out = NamedTempFile::new().unwrap();
+    let mut metas = layer_metas(1);
+    metas[0].max_decompressed_bytes = Some(64 * 1024);
+
+    let packer = StreamingPacker::new(
+        metas,
+        ImageSpec::Tar {
+            path: out.path().to_path_buf(),
+        },
+        None,
+    );
+    packer
+        .notify_layer_ready(0, layer_to_tempfile(&layer))
+        .await
+        .unwrap();
+
+    match packer.finish().await {
+        Err(Error::Layer { index: 0, .. }) => {}
+        other => panic!("expected a layer error for the layer past its limit; got {other:?}"),
+    }
 }

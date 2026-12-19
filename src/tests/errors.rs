@@ -97,6 +97,308 @@ fn corrupt_layer_is_a_layer_error_for_every_sink() {
     );
 }
 
+/// A gzip layer of one file that expands to `len` zero bytes, in a few hundred bytes.
+fn zero_gzip_layer(len: usize, limit: Option<u64>) -> LayerBlob {
+    let tar = LayerBuilder::new()
+        .add_file("zeros.bin", &vec![0u8; len], 0o644)
+        .finish();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&tar).unwrap();
+    let mut layer = blob(gz.finish().unwrap(), 0);
+    layer.media_type = "application/vnd.oci.image.layer.v1.tar+gzip".into();
+    layer.max_decompressed_bytes = limit;
+    layer
+}
+
+/// Assert that `result` failed because layer 0 expanded past a limit of 64 KiB.
+fn assert_past_the_limit(result: crate::Result<()>, sink: &str) {
+    let err = result.expect_err("a layer past its limit must fail");
+    assert!(
+        matches!(err, Error::Layer { index: 0, .. }),
+        "{sink}: expected a layer error; got {err:?}"
+    );
+    assert!(
+        error_chain(&err).contains("expands past the limit of 65536 bytes"),
+        "{sink}: the error must name the limit; got {}",
+        error_chain(&err)
+    );
+}
+
+#[test]
+fn a_layer_that_expands_past_its_limit_is_a_layer_error_for_every_sink() {
+    let work = TempDir::new().unwrap();
+    let limit = Some(64 * 1024);
+    let message_of = assert_past_the_limit;
+
+    let (rx, total) = channel(vec![zero_gzip_layer(1024 * 1024, limit)]);
+    message_of(
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        "tar",
+    );
+    let (rx, total) = channel(vec![zero_gzip_layer(1024 * 1024, limit)]);
+    message_of(
+        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+        "dir",
+    );
+    let scripts = TempDir::new().unwrap();
+    let mksquashfs = fake_mksquashfs(&scripts, "cat > /dev/null");
+    let (rx, total) = channel(vec![zero_gzip_layer(1024 * 1024, limit)]);
+    message_of(
+        crate::squashfs::write_squashfs_with_progress(
+            rx,
+            total,
+            &work.path().join("out.sqfs"),
+            Some(&mksquashfs),
+            None,
+        ),
+        "squashfs",
+    );
+    message_of(
+        crate::squashfs::write_layer_squashfs(
+            &zero_gzip_layer(1024 * 1024, limit),
+            &work.path().join("layer.sqfs"),
+            Some(&mksquashfs),
+        ),
+        "layer squashfs",
+    );
+    message_of(
+        crate::tar::write_layer_tar_file(
+            &zero_gzip_layer(1024 * 1024, limit),
+            &work.path().join("layer.tar"),
+        ),
+        "layer tar",
+    );
+}
+
+/// The first pass over a layer, which scans it before anything is written, stops a layer that
+/// expands past its limit. Otherwise the second pass would decompress the layer in full as it
+/// writes it, and the error would come from there.
+#[test]
+fn a_per_layer_sink_stops_an_oversized_layer_in_the_first_pass() {
+    let work = TempDir::new().unwrap();
+    let scripts = TempDir::new().unwrap();
+    let mksquashfs = fake_mksquashfs(&scripts, "cat > /dev/null");
+    let first_pass = |result: crate::Result<()>, what: &str, expected: &str| {
+        let err = result.expect_err("a layer past its limit must fail");
+        let chain = error_chain(&err);
+        assert!(
+            chain.contains(expected) && !chain.contains("cannot emit"),
+            "{what}: the first pass must reject the layer ({expected:?}); got {chain}"
+        );
+    };
+
+    let bomb = || zero_gzip_layer(1024 * 1024, Some(64 * 1024));
+    first_pass(
+        crate::tar::write_layer_tar_file(&bomb(), &work.path().join("layer.tar")),
+        "layer tar, decompression bomb",
+        "reading tar entry",
+    );
+    first_pass(
+        crate::squashfs::write_layer_squashfs(
+            &bomb(),
+            &work.path().join("layer.sqfs"),
+            Some(&mksquashfs),
+        ),
+        "layer squashfs, decompression bomb",
+        "reading tar entry",
+    );
+
+    let holey = || {
+        let tar = LayerBuilder::new()
+            .add_gnu_sparse(
+                "holey.bin",
+                &[(16 * 1024 * 1024 - 4, b"tail")],
+                16 * 1024 * 1024,
+            )
+            .finish();
+        let mut layer = blob(tar, 0);
+        layer.max_decompressed_bytes = Some(64 * 1024);
+        layer
+    };
+    first_pass(
+        crate::tar::write_layer_tar_file(&holey(), &work.path().join("layer.tar")),
+        "layer tar, old-GNU holes",
+        "expanding an old-GNU sparse file",
+    );
+}
+
+#[test]
+fn a_layer_within_its_limit_converts() {
+    let work = TempDir::new().unwrap();
+    let layer = zero_gzip_layer(1024 * 1024, Some(8 * 1024 * 1024));
+    let (rx, total) = channel(vec![layer]);
+    crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None).unwrap();
+}
+
+/// A layer of one sparse file whose few stored bytes stand for `real_size` bytes, in the given
+/// PAX sparse format.
+fn sparse_layer(version: &str, real_size: u64, limit: Option<u64>) -> LayerBlob {
+    let tar = LayerBuilder::new()
+        .add_pax_sparse("holey.bin", version, &[(0, b"head")], real_size)
+        .finish();
+    let mut layer = blob(tar, 0);
+    layer.max_decompressed_bytes = limit;
+    layer
+}
+
+#[test]
+fn a_sparse_file_that_expands_past_the_limit_is_a_layer_error_in_every_format() {
+    let work = TempDir::new().unwrap();
+    let scripts = TempDir::new().unwrap();
+    let mksquashfs = fake_mksquashfs(&scripts, "cat > /dev/null");
+    for version in ["0.0", "0.1", "1.0"] {
+        let layer = || sparse_layer(version, 16 * 1024 * 1024, Some(64 * 1024));
+
+        let (rx, total) = channel(vec![layer()]);
+        assert_past_the_limit(
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+            &format!("tar, sparse {version}"),
+        );
+        let (rx, total) = channel(vec![layer()]);
+        assert_past_the_limit(
+            crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+            &format!("dir, sparse {version}"),
+        );
+        assert_past_the_limit(
+            crate::squashfs::write_layer_squashfs(
+                &layer(),
+                &work.path().join("layer.sqfs"),
+                Some(&mksquashfs),
+            ),
+            &format!("layer squashfs, sparse {version}"),
+        );
+        let (rx, total) = channel(vec![layer()]);
+        assert_past_the_limit(
+            crate::squashfs::write_squashfs_with_progress(
+                rx,
+                total,
+                &work.path().join("out.sqfs"),
+                Some(&mksquashfs),
+                None,
+            ),
+            &format!("squashfs, sparse {version}"),
+        );
+        assert_past_the_limit(
+            crate::tar::write_layer_tar_file(&layer(), &work.path().join("layer.tar")),
+            &format!("layer tar, sparse {version}"),
+        );
+    }
+}
+
+#[test]
+fn an_old_gnu_sparse_file_that_expands_past_the_limit_is_a_layer_error_for_every_sink() {
+    let work = TempDir::new().unwrap();
+    let scripts = TempDir::new().unwrap();
+    let mksquashfs = fake_mksquashfs(&scripts, "cat > /dev/null");
+    let layer = || {
+        let tar = LayerBuilder::new()
+            .add_gnu_sparse(
+                "holey.bin",
+                &[(16 * 1024 * 1024 - 4, b"tail")],
+                16 * 1024 * 1024,
+            )
+            .finish();
+        let mut layer = blob(tar, 0);
+        layer.max_decompressed_bytes = Some(64 * 1024);
+        layer
+    };
+
+    let (rx, total) = channel(vec![layer()]);
+    assert_past_the_limit(
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        "tar",
+    );
+    let (rx, total) = channel(vec![layer()]);
+    assert_past_the_limit(
+        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+        "dir",
+    );
+    assert_past_the_limit(
+        crate::squashfs::write_layer_squashfs(
+            &layer(),
+            &work.path().join("layer.sqfs"),
+            Some(&mksquashfs),
+        ),
+        "layer squashfs",
+    );
+    let (rx, total) = channel(vec![layer()]);
+    assert_past_the_limit(
+        crate::squashfs::write_squashfs_with_progress(
+            rx,
+            total,
+            &work.path().join("out.sqfs"),
+            Some(&mksquashfs),
+            None,
+        ),
+        "squashfs",
+    );
+    assert_past_the_limit(
+        crate::tar::write_layer_tar_file(&layer(), &work.path().join("layer.tar")),
+        "layer tar",
+    );
+}
+
+#[test]
+fn an_old_gnu_sparse_file_cannot_hide_its_holes_behind_a_pax_size() {
+    let work = TempDir::new().unwrap();
+    let real_size = 16 * 1024 * 1024;
+    let tar = LayerBuilder::new()
+        .add_gnu_sparse_with_pax_size("holey.bin", (real_size - 4, b"tail"), real_size)
+        .finish();
+    let mut layer = blob(tar, 0);
+    layer.max_decompressed_bytes = Some(64 * 1024);
+    let (rx, total) = channel(vec![layer]);
+    assert_past_the_limit(
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        "tar",
+    );
+}
+
+#[test]
+fn a_sparse_file_within_the_limit_converts() {
+    let work = TempDir::new().unwrap();
+    for version in ["0.0", "0.1", "1.0"] {
+        let (rx, total) = channel(vec![sparse_layer(version, 16 * 1024, Some(64 * 1024))]);
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+            .unwrap_or_else(|e| panic!("sparse {version}: {e:?}"));
+    }
+}
+
+#[test]
+fn a_limit_under_the_data_fails_and_none_sets_no_limit() {
+    let work = TempDir::new().unwrap();
+    let tar = LayerBuilder::new()
+        .add_file("a.bin", &vec![7u8; 4000], 0o644)
+        .finish();
+    let len = tar.len() as u64;
+    let convert = |limit: Option<u64>| {
+        let mut layer = blob(tar.clone(), 0);
+        layer.max_decompressed_bytes = limit;
+        let (rx, total) = channel(vec![layer]);
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+    };
+    convert(Some(len)).expect("a layer of the length of its tar stream converts");
+    convert(None).expect("no limit converts");
+    let err = convert(Some(4096)).expect_err("a limit under the file data must fail");
+    assert!(matches!(err, Error::Layer { index: 0, .. }), "got {err:?}");
+}
+
+#[test]
+fn stream_bytes_and_sparse_holes_draw_on_one_budget() {
+    // The stored bytes and the holes are each under the limit, and together over it.
+    let work = TempDir::new().unwrap();
+    for version in ["0.0", "0.1", "1.0"] {
+        let (rx, total) = channel(vec![sparse_layer(version, 63 * 1024, Some(64 * 1024))]);
+        assert_past_the_limit(
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+            &format!("sparse {version}"),
+        );
+        let (rx, total) = channel(vec![sparse_layer(version, 63 * 1024, Some(1024 * 1024))]);
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+            .unwrap_or_else(|e| panic!("sparse {version} under a larger limit: {e:?}"));
+    }
+}
+
 #[test]
 fn a_header_entry_is_a_layer_error_for_the_merged_sinks_too() {
     let evil_path = pax_record("path", "renamed/by/x");
