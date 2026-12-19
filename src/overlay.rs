@@ -128,6 +128,9 @@ impl<W: Write> Write for TrackedWriter<W> {
 ///
 /// A PAX-format sparse file stands for a plain regular file: it is returned as
 /// one, under its real path and with its holes filled back in.
+///
+/// An entry that holds no file, such as a PAX global header, fails with a layer error. Every
+/// reader of a layer opens its entries here, so none of them passes such an entry on.
 fn open_entry<'e, R: Read>(
     blob: &LayerBlob,
     entry: &'e mut tar::Entry<'_, R>,
@@ -145,6 +148,7 @@ fn open_entry<'e, R: Read>(
             .into_owned(),
     };
     let path = normalize_path(&raw_path);
+    reject_metadata_entry(blob, &canonical, &path)?;
     let data: Box<dyn Read + 'e> = match pax_sparse {
         Some(sparse) => {
             sparse.rewrite_header(&mut canonical);
@@ -385,6 +389,46 @@ fn removed_by_later_entry(
     path.ancestors()
         .skip(1)
         .any(|ancestor| non_dir_at.get(ancestor).is_some_and(|&at| at > position))
+}
+
+/// Fail on an entry that holds no file, such as a PAX global header, a Solaris extended header
+/// (`X`) or a type that this crate does not know.
+///
+/// The `tar` crate consumes the local PAX headers (`x`) and the GNU long name entries, and
+/// the writers use the records that they read. It returns any other header as an entry, and a
+/// writer would pass it on unread. `mksquashfs` then applies its records to the entries after
+/// it. A `path` record renames the next entry, a `size` record moves where that entry ends so
+/// that its data reads as more entries, and a `trusted.overlay.*` record sets an overlayfs
+/// control attribute. None of that passes the checks that the writers make.
+fn reject_metadata_entry(
+    blob: &LayerBlob,
+    canonical: &CanonicalTarHeader,
+    path: &Path,
+) -> Result<(), MergeError> {
+    let kind = canonical.entry_type();
+    if matches!(
+        kind,
+        EntryType::Regular
+            | EntryType::Continuous
+            | EntryType::Link
+            | EntryType::Symlink
+            | EntryType::Char
+            | EntryType::Block
+            | EntryType::Directory
+            | EntryType::Fifo
+            | EntryType::GNUSparse
+    ) {
+        return Ok(());
+    }
+    Err(layer_error(
+        blob,
+        format!(
+            "entry {} has the type flag {:?}, which holds no file",
+            path.display(),
+            kind.as_byte() as char
+        ),
+        io::Error::from(io::ErrorKind::InvalidData),
+    ))
 }
 
 fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {

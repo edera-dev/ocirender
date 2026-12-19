@@ -9,7 +9,7 @@ use crate::{
 use tar::{Archive, EntryType};
 use tempfile::TempDir;
 
-use super::helpers::{self, LayerBuilder, blob};
+use super::helpers::{self, LayerBuilder, blob, layer_with_headers, pax_record};
 
 const OPAQUE_XATTR: &str = "SCHILY.xattr.trusted.overlay.opaque";
 
@@ -191,6 +191,41 @@ fn hard_link_out_of_the_layer_is_an_error() {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+#[test]
+fn a_header_entry_cannot_carry_overlay_attributes_past_the_filter() {
+    let evil = pax_record("SCHILY.xattr.trusted.overlay.redirect", "/lower");
+    let benign = pax_record("comment", "hi");
+    for (what, headers) in [
+        ("a Solaris extended header", vec![(b'X', evil.clone())]),
+        ("a global header", vec![(b'g', evil.clone())]),
+        (
+            "a local header and then a global one",
+            vec![(b'x', benign), (b'g', evil)],
+        ),
+    ] {
+        let layer = layer_with_headers(&headers);
+        let mut out = Vec::new();
+        let err = write_layer_tar(&layer, &mut out)
+            .expect_err(what)
+            .into_error(std::path::Path::new("x"));
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "{what}: expected a layer error; got {err:?}"
+        );
+        assert!(
+            !out.windows(b"trusted.overlay".len())
+                .any(|w| w == b"trusted.overlay"),
+            "{what}: the output must not hold an overlay attribute"
+        );
+    }
+}
+
+#[test]
+fn a_local_pax_header_is_still_accepted() {
+    let layer = layer_with_headers(&[(b'x', pax_record("comment", "hi"))]);
+    layer_tar(&layer);
 }
 
 #[test]
