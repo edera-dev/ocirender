@@ -40,6 +40,18 @@ use tar::{Builder, EntryType, Header};
 /// every emitted entry instead.
 const OWNER_NAME_PAX_KEYS: [&str; 2] = ["uname", "gname"];
 
+/// PAX records that tell a reader where an entry ends and what it is called. A reader prefers
+/// them to the header, so a record copied from the layer can disagree with the entry that is
+/// written: a sparse file is written at its expanded size, and the path is written normalised.
+/// `mksquashfs` would then read the entry at the other size or under the other name, and could
+/// take the rest of the data for more entries. [`CanonicalTarHeader::write_to_tar`] never copies
+/// these records. It sets the size and the path from the entry that it writes.
+const STRUCTURAL_PAX_KEYS: [&str; 2] = ["size", "path"];
+
+/// The size from which the header's octal size field no longer holds a size, 8 GiB. A larger
+/// size goes in a `size` record that matches the header.
+const OCTAL_SIZE_LIMIT: u64 = 1 << 33;
+
 /// A tar header paired with its PAX extended header key-value pairs.
 ///
 /// All path and link-target accessors on this type prefer the PAX value over
@@ -136,6 +148,9 @@ impl CanonicalTarHeader {
             header,
             pax_extensions,
         };
+        // The data of the entry is as long as the entry says, which is the PAX `size` record
+        // when there is one. The header can say something else.
+        canonical.header.set_size(entry.size());
         // Re-emitting the sparse header, whose size field counts only the
         // stored chunks, ahead of the expanded data would desynchronise the
         // output stream at the first hole.
@@ -294,18 +309,18 @@ impl CanonicalTarHeader {
         target_path: &Path,
         builder: &mut Builder<W>,
     ) -> io::Result<()> {
-        let link_path_str = link_path.to_string_lossy();
-        let target_str = target_path.to_string_lossy();
+        let link_bytes = link_path.as_os_str().as_bytes();
+        let target_bytes = target_path.as_os_str().as_bytes();
 
         // Emit PAX extensions for path and/or linkpath when the values exceed
         // the 100-byte USTAR field limits.  These must be emitted before the
         // main entry; `append_pax_extensions` queues them for exactly that.
         let mut pax: Vec<(&str, Vec<u8>)> = Vec::new();
-        if link_path_str.len() > 100 {
-            pax.push(("path", link_path_str.as_bytes().to_vec()));
+        if link_bytes.len() > 100 {
+            pax.push(("path", link_bytes.to_vec()));
         }
-        if target_str.len() > 100 {
-            pax.push(("linkpath", target_str.as_bytes().to_vec()));
+        if target_bytes.len() > 100 {
+            pax.push(("linkpath", target_bytes.to_vec()));
         }
         if !pax.is_empty() {
             builder.append_pax_extensions(pax.iter().map(|(k, v)| (*k, v.as_slice())))?;
@@ -323,7 +338,7 @@ impl CanonicalTarHeader {
             let raw = header.as_mut_bytes();
             let field = &mut raw[0..100];
             field.fill(0);
-            let bytes = link_path_str.as_bytes();
+            let bytes = link_bytes;
             let len = bytes.len().min(100);
             field[..len].copy_from_slice(&bytes[..len]);
         }
@@ -336,7 +351,7 @@ impl CanonicalTarHeader {
             let raw = header.as_mut_bytes();
             let field = &mut raw[157..257];
             field.fill(0);
-            let bytes = target_str.as_bytes();
+            let bytes = target_bytes;
             let len = bytes.len().min(100);
             field[..len].copy_from_slice(&bytes[..len]);
         }
@@ -354,29 +369,54 @@ impl CanonicalTarHeader {
     /// Write this entry to `builder` at `path`, streaming `data` as the file
     /// content.
     ///
-    /// All stored PAX extensions — including binary-valued ones such as
+    /// The stored PAX extensions — including binary-valued ones such as
     /// `SCHILY.xattr.security.capability` — are emitted verbatim before the
-    /// main entry via [`tar::Builder::append_pax_extensions`], except the
-    /// owner names: `uname`/`gname` are dropped from both the PAX extensions
-    /// and the header so that consumers take ownership from `uid`/`gid`.
+    /// main entry via [`tar::Builder::append_pax_extensions`], except:
+    ///
+    /// - The owner names: `uname`/`gname` are dropped from both the PAX
+    ///   extensions and the header so that consumers take ownership from
+    ///   `uid`/`gid`.
+    /// - The `size` and `path` records: the header holds the size of the data
+    ///   that follows, and `path` names the entry. See
+    ///   [`STRUCTURAL_PAX_KEYS`]. A size that the header can't hold in octal is
+    ///   the exception, and gets a `size` record that matches the header.
     pub fn write_to_tar<W: Write, R: Read>(
         &self,
         path: &Path,
         data: R,
         builder: &mut Builder<W>,
     ) -> io::Result<()> {
-        let mut pax = self
-            .pax_extensions
-            .iter()
-            .filter(|(k, _)| !OWNER_NAME_PAX_KEYS.contains(&k.as_str()))
-            .peekable();
-        if pax.peek().is_some() {
-            builder.append_pax_extensions(pax.map(|(k, v)| (k.as_str(), v.as_slice())))?;
-        }
         let mut header = self.header_for_emit();
-        check_path_to_write(path, header.entry_type(), header.size()?)?;
+        let size = header.size()?;
+        check_path_to_write(path, header.entry_type(), size)?;
+        let pax = self.emitted_pax_extensions(size);
+        if !pax.is_empty() {
+            builder.append_pax_extensions(pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+        }
         builder.append_data(&mut header, path, data)?;
         Ok(())
+    }
+
+    /// The PAX records that [`write_to_tar`](Self::write_to_tar) writes ahead of an entry whose
+    /// header holds `size`: the records of the layer, less the owner names and the records that
+    /// say where the entry ends or what it is called (see [`STRUCTURAL_PAX_KEYS`]).
+    ///
+    /// A size that the header's octal field can't hold goes in a `size` record that matches the
+    /// header, because a reader may not know the base-256 form.
+    pub(crate) fn emitted_pax_extensions(&self, size: u64) -> Vec<(String, Vec<u8>)> {
+        let mut pax: Vec<(String, Vec<u8>)> = self
+            .pax_extensions
+            .iter()
+            .filter(|(k, _)| {
+                !OWNER_NAME_PAX_KEYS.contains(&k.as_str())
+                    && !STRUCTURAL_PAX_KEYS.contains(&k.as_str())
+            })
+            .cloned()
+            .collect();
+        if size >= OCTAL_SIZE_LIMIT {
+            pax.push(("size".to_string(), size.to_string().into_bytes()));
+        }
+        pax
     }
 }
 

@@ -16,6 +16,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     path::{Component, Path, PathBuf},
 };
 
@@ -40,7 +41,7 @@ enum WhiteoutState {
 struct WhiteoutNode {
     /// Suppression state at this path component, if any.
     state: Option<WhiteoutState>,
-    children: HashMap<String, WhiteoutNode>,
+    children: HashMap<OsString, WhiteoutNode>,
 }
 
 /// A path trie that records whiteout suppressions and answers suppression
@@ -99,7 +100,7 @@ impl WhiteoutTracker {
                     }
                 }
             }
-            match node.children.get(comp.as_str()) {
+            match node.children.get(comp.as_os_str()) {
                 Some(child) => node = child,
                 None => return false,
             }
@@ -129,15 +130,16 @@ impl WhiteoutTracker {
     }
 }
 
-/// Extract the [`Component::Normal`] segments of `path` as owned strings,
-/// discarding root, prefix, and `.`/`..` components.
+/// Extract the [`Component::Normal`] segments of `path` as owned names,
+/// discarding root, prefix, and `.`/`..` components. A name that is not valid
+/// UTF-8 keeps its bytes, so two such names don't share a key.
 ///
 /// Used to build consistent trie keys regardless of how the path was
 /// originally formatted.
-fn normal_components(path: &Path) -> Vec<String> {
+fn normal_components(path: &Path) -> Vec<OsString> {
     path.components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            Component::Normal(s) => Some(s.to_os_string()),
             _ => None,
         })
         .collect()
