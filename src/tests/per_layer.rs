@@ -228,6 +228,335 @@ fn a_local_pax_header_is_still_accepted() {
     layer_tar(&layer);
 }
 
+/// A channel already holding `layers`, as the merged sinks take them.
+fn channel_of(layers: Vec<LayerBlob>) -> (std::sync::mpsc::Receiver<crate::LayerItem>, usize) {
+    let total = layers.len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for layer in layers {
+        tx.send(Ok(layer)).unwrap();
+    }
+    (rx, total)
+}
+
+#[test]
+fn a_header_entry_with_data_cannot_hide_entries_in_it() {
+    // `mksquashfs` reads the data of these entries as more entries. The tar crate reads it as data.
+    let inner = {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_path("smuggled").unwrap();
+        header.set_size(6);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &b"secret"[..]).unwrap();
+        let mut bytes = builder.into_inner().unwrap();
+        bytes.truncate(1024);
+        bytes
+    };
+    let entry = |name: &str, kind: EntryType, link: Option<&str>| {
+        let mut bytes = Vec::new();
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_entry_type(kind);
+        if let Some(link) = link {
+            header.set_link_name(link).unwrap();
+        }
+        header.set_size(1024);
+        header.set_mode(0o644);
+        header.set_cksum();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&inner);
+        bytes.extend(std::iter::repeat_n(0u8, 1024));
+        blob(bytes, 0)
+    };
+    type Layer<'a> = (&'a str, Box<dyn Fn() -> LayerBlob + 'a>);
+    let layers: Vec<Layer> = vec![
+        (
+            "a directory",
+            Box::new(|| entry("d/", EntryType::Directory, None)),
+        ),
+        (
+            "a symlink",
+            Box::new(|| entry("l", EntryType::Symlink, Some("x"))),
+        ),
+        (
+            "a hard link",
+            Box::new(|| entry("h", EntryType::Link, Some("t"))),
+        ),
+        (
+            "a character device",
+            Box::new(|| entry("c", EntryType::Char, None)),
+        ),
+        (
+            "a block device",
+            Box::new(|| entry("b", EntryType::Block, None)),
+        ),
+        ("a FIFO", Box::new(|| entry("f", EntryType::Fifo, None))),
+        (
+            "a regular entry named like a directory",
+            Box::new(|| entry("r/", EntryType::Regular, None)),
+        ),
+    ];
+    for (what, make) in &layers {
+        let mut out = Vec::new();
+        let err = write_layer_tar(&make(), &mut out)
+            .expect_err(what)
+            .into_error(std::path::Path::new("x"));
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "{what}: expected a layer error; got {err:?}"
+        );
+        let work = TempDir::new().unwrap();
+        let (rx, total) = channel_of(vec![make()]);
+        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
+            .expect_err(what);
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "merged, {what}: expected a layer error; got {err:?}"
+        );
+    }
+}
+
+/// A tar entry, `smuggled`, as two blocks: the header and the data. `mksquashfs` reads it as an
+/// entry wherever the data of another entry holds it.
+fn smuggled_entry() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut bytes);
+        let mut header = tar::Header::new_ustar();
+        header.set_path("smuggled").unwrap();
+        header.set_size(6);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &b"secret"[..]).unwrap();
+        builder.finish().unwrap();
+    }
+    bytes.truncate(1024);
+    bytes
+}
+
+/// A layer of one PAX sparse file under the placeholder name `placeholder`. It stands for a
+/// file of 1024 bytes at `name`, and its data is `smuggled_entry()`.
+fn sparse_layer_named(name: &str) -> LayerBlob {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut pax = Vec::new();
+    for (key, value) in [
+        ("GNU.sparse.name", name),
+        ("GNU.sparse.size", "1024"),
+        ("GNU.sparse.numblocks", "1"),
+        ("GNU.sparse.offset", "0"),
+        ("GNU.sparse.numbytes", "1024"),
+    ] {
+        pax.extend(pax_record(key, value));
+    }
+    let mut local = tar::Header::new_ustar();
+    local.set_path("pax-header").unwrap();
+    local.set_entry_type(EntryType::XHeader);
+    local.set_size(pax.len() as u64);
+    local.set_cksum();
+    builder.append(&local, pax.as_slice()).unwrap();
+    let mut entry = tar::Header::new_ustar();
+    entry.set_path("placeholder").unwrap();
+    entry.set_entry_type(EntryType::Regular);
+    entry.set_size(1024);
+    entry.set_mode(0o644);
+    entry.set_cksum();
+    builder.append(&entry, smuggled_entry().as_slice()).unwrap();
+    blob(builder.into_inner().unwrap(), 0)
+}
+
+#[test]
+fn a_sparse_file_named_like_a_directory_cannot_hide_entries_in_it() {
+    // The header path is a placeholder. The real path comes from a `GNU.sparse.name` record, and
+    // `mksquashfs` makes an entry whose path ends in a slash a directory.
+    let make = || sparse_layer_named("evil/");
+    let mut out = Vec::new();
+    let err = write_layer_tar(&make(), &mut out)
+        .expect_err("per-layer")
+        .into_error(std::path::Path::new("x"));
+    assert!(
+        matches!(err, Error::Layer { index: 0, .. }),
+        "per-layer: expected a layer error; got {err:?}"
+    );
+    let work = TempDir::new().unwrap();
+    let (rx, total) = channel_of(vec![make()]);
+    let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
+        .expect_err("merged");
+    assert!(
+        matches!(err, Error::Layer { index: 0, .. }),
+        "merged: expected a layer error; got {err:?}"
+    );
+}
+
+#[test]
+fn a_hard_link_named_like_a_directory_cannot_become_a_file_with_data() {
+    // A whiteout removes the target of the link, so the merge writes the link as a regular file
+    // with the data of the target. `mksquashfs` would make `evil/` a directory and read that
+    // data as more entries.
+    let layers = |whiteout: bool| {
+        let mut layers = vec![
+            blob(
+                LayerBuilder::new()
+                    .add_file("target", &smuggled_entry(), 0o644)
+                    .finish(),
+                0,
+            ),
+            blob(
+                LayerBuilder::new().add_hardlink("evil/", "target").finish(),
+                1,
+            ),
+        ];
+        if whiteout {
+            layers.push(blob(
+                LayerBuilder::new().add_whiteout("", "target").finish(),
+                2,
+            ));
+        }
+        layers
+    };
+    let mut out = Vec::new();
+    let err = crate::overlay::merge_layers_into(layers(true), &mut out).unwrap_err();
+    let message = format!("{err:?}");
+    assert!(message.contains("path ends in a slash"), "{message}");
+
+    // Without the whiteout the link stays a link, which holds no data.
+    let mut out = Vec::new();
+    crate::overlay::merge_layers_into(layers(false), &mut out).unwrap();
+}
+
+/// The paths in the squashfs image of a layer, as `unsquashfs` lists them.
+async fn squashfs_paths(layer: LayerBlob) -> Vec<String> {
+    let dir = TempDir::new().unwrap();
+    let image = dir.path().join("layer.squashfs");
+    convert_layer_squashfs(layer, &image, None).await.unwrap();
+    let listing = Command::new("unsquashfs")
+        .arg("-ll")
+        .arg(&image)
+        .output()
+        .expect("unsquashfs is installed with squashfs-tools");
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|l| l.split_once("squashfs-root/").map(|(_, p)| p.to_string()))
+        .collect()
+}
+
+/// The header and data blocks of one entry, then the end of the archive.
+fn one_entry_layer(header: &tar::Header, data: &[u8]) -> LayerBlob {
+    let mut bytes = header.as_bytes().to_vec();
+    bytes.extend_from_slice(data);
+    bytes.extend(std::iter::repeat_n(0u8, (512 - data.len() % 512) % 512));
+    bytes.extend(std::iter::repeat_n(0u8, 1024));
+    blob(bytes, 0)
+}
+
+/// The raw path and mode of each entry that a writer emitted.
+fn emitted_paths_and_modes(tar_bytes: &[u8]) -> Vec<(Vec<u8>, u32)> {
+    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    archive
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.path_bytes().into_owned(), e.header().mode().unwrap())
+        })
+        .collect()
+}
+
+/// The tar that each writer emits for a layer: the per-layer writer and the merged tar sink.
+fn emitted_by_both_writers(make: impl Fn() -> LayerBlob) -> Vec<(&'static str, Vec<u8>)> {
+    let work = TempDir::new().unwrap();
+    let merged = work.path().join("merged.tar");
+    let (rx, total) = channel_of(vec![make()]);
+    crate::tar::write_tar_with_progress(rx, total, &merged, None).unwrap();
+    vec![
+        ("per-layer", layer_tar(&make())),
+        ("merged", std::fs::read(&merged).unwrap()),
+    ]
+}
+
+#[tokio::test]
+async fn a_mode_with_a_file_type_bit_cannot_hide_entries_in_a_regular_file() {
+    // `mksquashfs` ORs the mode into the type, so a regular entry with the mode of a directory,
+    // a socket and so on stops being a regular file for it, and it reads the data as entries.
+    for mode in [0o040644, 0o140644, 0o120644, 0o060644, 0o020644, 0o010644] {
+        let mut header = tar::Header::new_ustar();
+        header.set_path("f").unwrap();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(1024);
+        header.set_mode(mode);
+        header.set_cksum();
+        let make = || one_entry_layer(&header, &smuggled_entry());
+        for (writer, bytes) in emitted_by_both_writers(make) {
+            assert_eq!(
+                emitted_paths_and_modes(&bytes),
+                vec![(b"f".to_vec(), 0o644)],
+                "{writer}: mode {mode:o}"
+            );
+        }
+        assert_eq!(
+            squashfs_paths(make()).await,
+            vec!["f".to_string()],
+            "mode {mode:o}"
+        );
+    }
+
+    // `mksquashfs` also reads a mode that the `tar` crate refuses: a base-256 number, and digits
+    // followed by other bytes. Both fail the layer, so no writer copies them.
+    for (what, field) in [
+        ("base-256", &[0x80u8, 0, 0, 0, 0, 0, 0xc1, 0xa4][..]),
+        ("digits and a byte", &b"140644 x"[..]),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_path("f").unwrap();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(1024);
+        header.as_mut_bytes()[100..108].copy_from_slice(field);
+        header.set_cksum();
+        let make = || one_entry_layer(&header, &smuggled_entry());
+        let mut out = Vec::new();
+        let err = write_layer_tar(&make(), &mut out)
+            .expect_err(what)
+            .into_error(std::path::Path::new("x"));
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "per-layer, {what}: expected a layer error; got {err:?}"
+        );
+        let work = TempDir::new().unwrap();
+        let (rx, total) = channel_of(vec![make()]);
+        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
+            .expect_err(what);
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "merged, {what}: expected a layer error; got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn the_special_permission_bits_of_a_mode_are_kept() {
+    let mut header = tar::Header::new_ustar();
+    header.set_path("suid").unwrap();
+    header.set_entry_type(EntryType::Regular);
+    header.set_size(0);
+    header.set_mode(0o104755);
+    header.set_cksum();
+    for (writer, bytes) in emitted_by_both_writers(|| one_entry_layer(&header, b"")) {
+        assert_eq!(
+            emitted_paths_and_modes(&bytes),
+            vec![(b"suid".to_vec(), 0o4755)],
+            "{writer}"
+        );
+    }
+}
+
+#[test]
+fn a_regular_file_with_data_and_a_plain_path_is_still_accepted() {
+    let layer = LayerBuilder::new()
+        .add_file("dir/file", b"data", 0o644)
+        .finish();
+    layer_tar(&blob(layer, 0));
+}
+
 #[test]
 fn the_last_entry_of_a_duplicated_path_wins() {
     let layer = LayerBuilder::new()
