@@ -34,7 +34,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use tar::{Builder, EntryType};
@@ -137,6 +139,7 @@ fn open_entry<'e, R: Read>(
 ) -> Result<(CanonicalTarHeader, PathBuf, Box<dyn Read + 'e>), MergeError> {
     let mut canonical = CanonicalTarHeader::from_entry(entry)
         .map_err(|e| layer_error(blob, "reading entry header", e))?;
+    reject_repeated_pax_records(blob, &canonical, entry.path_bytes().as_ref())?;
 
     let pax_sparse = PaxSparse::detect(&canonical.pax_extensions)
         .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
@@ -220,21 +223,18 @@ fn process_layer<W: Write>(
             continue;
         }
 
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file_name = name_of(&path);
 
         // Whiteout entries set suppression rules for older layers and are
         // never emitted themselves.
-        if file_name == ".wh..wh..opq" {
+        if file_name == b".wh..wh..opq" {
             let parent = path.parent().unwrap_or(Path::new(""));
             whiteout.insert_opaque(parent, blob.index);
             continue;
         }
-        if let Some(real_name) = file_name.strip_prefix(".wh.") {
+        if let Some(real_name) = file_name.strip_prefix(b".wh.") {
             let parent = path.parent().unwrap_or(Path::new(""));
-            whiteout.insert_simple(&parent.join(real_name), blob.index);
+            whiteout.insert_simple(&parent.join(OsStr::from_bytes(real_name)), blob.index);
             continue;
         }
 
@@ -393,8 +393,14 @@ struct LayerScan {
 /// without a name, or one under the `.wh..wh.` prefix that the OCI image
 /// specification reserves (such as the `.wh..wh.plnk` of AUFS), except for the
 /// opaque marker `.wh..wh..opq`.
-fn is_reserved_whiteout_name(name: &str) -> bool {
-    name == ".wh." || (name.starts_with(".wh..wh.") && name != ".wh..wh..opq")
+fn is_reserved_whiteout_name(name: &[u8]) -> bool {
+    name == b".wh." || (name.starts_with(b".wh..wh.") && name != b".wh..wh..opq")
+}
+
+/// The last component of `path`, as bytes. A name that is not valid UTF-8 keeps its bytes, like
+/// the path of the entry does.
+fn name_of(path: &Path) -> &[u8] {
+    path.file_name().map(OsStrExt::as_bytes).unwrap_or_default()
 }
 
 /// Record the directories above `path` as held by the layer.
@@ -460,6 +466,42 @@ fn reject_metadata_entry(
     ))
 }
 
+/// The PAX keys that name or size an entry, which the writers used to copy. A repeated record
+/// gives two readers two answers.
+const SINGLE_PAX_KEYS: [&str; 2] = ["path", "size"];
+
+/// Fail on an entry whose PAX header repeats a record that names or sizes it.
+///
+/// The `tar` crate reads the first `path` and the first `size` record. Go's `archive/tar` and
+/// `mksquashfs` read the last. The writers drop these records and write the first, so a layer
+/// that repeats one shows the files that the `tar` crate sees here, and a container runtime
+/// that uses Go unpacks others. A usual tar writer never repeats these keys.
+fn reject_repeated_pax_records(
+    blob: &LayerBlob,
+    canonical: &CanonicalTarHeader,
+    path: &[u8],
+) -> Result<(), MergeError> {
+    for key in SINGLE_PAX_KEYS {
+        if canonical
+            .pax_extensions
+            .iter()
+            .filter(|(k, _)| k == key)
+            .count()
+            > 1
+        {
+            return Err(layer_error(
+                blob,
+                format!(
+                    "entry {} repeats the PAX record {key}",
+                    String::from_utf8_lossy(path)
+                ),
+                io::Error::from(io::ErrorKind::InvalidData),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Fail on an entry that has data after its header but is not a regular file.
 ///
 /// The `tar` crate reads `size` bytes after every entry, and the writers copy them. `mksquashfs`
@@ -514,23 +556,24 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         // Same path as the second pass uses, including PAX sparse names.
         let (canonical, path, _) = open_entry(blob, &mut entry)?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file_name = name_of(&path);
         let parent = path.parent().unwrap_or(Path::new(""));
-        if is_reserved_whiteout_name(&file_name) {
+        if is_reserved_whiteout_name(file_name) {
             continue;
         }
-        if file_name == ".wh..wh..opq" || file_name.starts_with(".wh.") {
+        if file_name == b".wh..wh..opq" || file_name.starts_with(b".wh.") {
             // The layer holds a path in this directory, so it holds the
             // directory, even when it also whites it out.
             add_ancestors(&mut scan.dirs, &path);
         }
-        if file_name == ".wh..wh..opq" {
+        if file_name == b".wh..wh..opq" {
             opaque_marks.push((path.clone(), parent.to_path_buf(), position));
-        } else if let Some(real_name) = file_name.strip_prefix(".wh.") {
-            whiteouts.push((path.clone(), parent.join(real_name), position));
+        } else if let Some(real_name) = file_name.strip_prefix(b".wh.") {
+            whiteouts.push((
+                path.clone(),
+                parent.join(OsStr::from_bytes(real_name)),
+                position,
+            ));
         } else {
             scan.last.insert(
                 path.clone(),
@@ -629,17 +672,14 @@ pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeE
             continue;
         }
 
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file_name = name_of(&path);
         let parent = path.parent().unwrap_or(Path::new(""));
 
-        if file_name == ".wh..wh..opq" || is_reserved_whiteout_name(&file_name) {
+        if file_name == b".wh..wh..opq" || is_reserved_whiteout_name(file_name) {
             continue;
         }
-        if let Some(real_name) = file_name.strip_prefix(".wh.") {
-            let target = parent.join(real_name);
+        if let Some(real_name) = file_name.strip_prefix(b".wh.") {
+            let target = parent.join(OsStr::from_bytes(real_name));
             if !scan.present.contains(&target)
                 && !scan.dirs.contains(&target)
                 && !removed_by_later_entry(&scan.non_dir_at, &path, position)
@@ -1056,7 +1096,13 @@ fn finish_output<W: Write>(
 /// Normalising to a plain relative path (`usr/bin/cat`) gives consistent keys
 /// for the tracker data structures and the emitted tar entries.
 pub fn normalize_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    let s = s.trim_start_matches("./").trim_start_matches('/');
-    PathBuf::from(s)
+    // Work on the bytes. A name that is not valid UTF-8 keeps its bytes.
+    let mut bytes = p.as_os_str().as_bytes();
+    while let Some(rest) = bytes.strip_prefix(b"./") {
+        bytes = rest;
+    }
+    while let Some(rest) = bytes.strip_prefix(b"/") {
+        bytes = rest;
+    }
+    PathBuf::from(OsStr::from_bytes(bytes))
 }

@@ -3,22 +3,12 @@
 //! written as an output error, and mksquashfs failing as its own failure,
 //! whichever side of the pipe notices a problem first.
 
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, sync::mpsc};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 
 use tempfile::TempDir;
 
-use super::helpers::{LayerBuilder, blob, error_chain, layer_with_headers, pax_record};
-use crate::{Error, LayerBlob, LayerItem};
-
-/// A channel already holding `layers`, as the sinks take them.
-fn channel(layers: Vec<LayerBlob>) -> (mpsc::Receiver<LayerItem>, usize) {
-    let total = layers.len();
-    let (tx, rx) = mpsc::channel();
-    for layer in layers {
-        tx.send(Ok(layer)).unwrap();
-    }
-    (rx, total)
-}
+use super::helpers::{LayerBuilder, blob, channel, error_chain, layer_with_headers, pax_record};
+use crate::{Error, LayerBlob};
 
 /// `len` bytes that do not compress, so a gzip stream of them is long enough
 /// to cut off partway through.

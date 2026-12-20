@@ -9,7 +9,9 @@ use crate::{
 use tar::{Archive, EntryType};
 use tempfile::TempDir;
 
-use super::helpers::{self, LayerBuilder, blob, layer_with_headers, pax_record};
+use super::helpers::{
+    self, LayerBuilder, blob, layer_with_headers, layer_with_records, pax_record,
+};
 
 const OPAQUE_XATTR: &str = "SCHILY.xattr.trusted.overlay.opaque";
 
@@ -220,6 +222,352 @@ fn a_header_entry_cannot_carry_overlay_attributes_past_the_filter() {
             "{what}: the output must not hold an overlay attribute"
         );
     }
+}
+
+/// What an emitted tar holds, entry by entry: the path, the size and the keys of its PAX records.
+fn emitted_entries(tar_bytes: &[u8]) -> Vec<(String, u64, Vec<String>)> {
+    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let mut entry = entry.unwrap();
+            let keys = crate::canonical::CanonicalTarHeader::from_entry(&mut entry)
+                .unwrap()
+                .pax_extensions
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            (
+                entry.path().unwrap().to_string_lossy().into_owned(),
+                entry.size(),
+                keys,
+            )
+        })
+        .collect()
+}
+
+/// The tar that each writer emits for a layer: the per-layer writer and the merged tar sink.
+/// `make` builds the layer once for each writer.
+fn emitted_by_every_writer(make: impl Fn() -> LayerBlob) -> Vec<(&'static str, Vec<u8>)> {
+    let work = TempDir::new().unwrap();
+    let merged = work.path().join("merged.tar");
+    let (rx, total) = helpers::channel(vec![make()]);
+    crate::tar::write_tar_with_progress(rx, total, &merged, None).unwrap();
+    vec![
+        ("per-layer", layer_tar(&make())),
+        ("merged", std::fs::read(&merged).unwrap()),
+    ]
+}
+
+#[test]
+fn a_size_record_cannot_end_an_expanded_sparse_file_early() {
+    // The stored data is 1 KiB that holds a whole tar entry, `smuggled`, after a hole of 1 KiB.
+    // The size record names the stored size. The file is written at its expanded size, 2 KiB.
+    let mut inner = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut inner);
+        let mut header = tar::Header::new_ustar();
+        header.set_path("smuggled").unwrap();
+        header.set_size(6);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &b"secret"[..]).unwrap();
+        builder.finish().unwrap();
+    }
+    inner.truncate(1024);
+    let layer = || {
+        layer_with_records(
+            &[
+                ("GNU.sparse.size", "2048".into()),
+                ("GNU.sparse.numblocks", "1".into()),
+                ("GNU.sparse.offset", "1024".into()),
+                ("GNU.sparse.numbytes", "1024".into()),
+                ("size", "1024".into()),
+            ],
+            "holey",
+            1024,
+            &inner,
+        )
+    };
+    for (writer, bytes) in emitted_by_every_writer(layer) {
+        assert_eq!(
+            emitted_entries(&bytes),
+            vec![("holey".to_string(), 2048, vec![])],
+            "{writer}: the file is one entry of its expanded size, with no size record"
+        );
+    }
+}
+
+#[test]
+fn the_header_of_an_entry_says_the_size_of_its_data() {
+    // The PAX size record wins over the header, so the data is 4 bytes long.
+    let layer = || layer_with_records(&[("size", "4".into())], "file", 1024, b"abcd");
+    for (writer, bytes) in emitted_by_every_writer(layer) {
+        assert_eq!(
+            emitted_entries(&bytes),
+            vec![("file".to_string(), 4, vec![])],
+            "{writer}"
+        );
+    }
+}
+
+#[test]
+fn a_path_record_does_not_name_an_entry_again() {
+    // The path is written normalised, and the record that it came from is not copied.
+    let layer = || layer_with_records(&[("path", "./a//b/./c".into())], "ignored", 1, b"x");
+    for (writer, bytes) in emitted_by_every_writer(layer) {
+        assert_eq!(
+            emitted_entries(&bytes),
+            vec![("a/b/c".to_string(), 1, vec![])],
+            "{writer}"
+        );
+    }
+}
+
+#[test]
+fn other_records_are_still_copied() {
+    let layer = || {
+        layer_with_records(
+            &[("SCHILY.xattr.user.k", "v".into()), ("size", "1".into())],
+            "file",
+            1,
+            b"x",
+        )
+    };
+    for (writer, bytes) in emitted_by_every_writer(layer) {
+        assert_eq!(
+            emitted_entries(&bytes),
+            vec![(
+                "file".to_string(),
+                1,
+                vec!["SCHILY.xattr.user.k".to_string()]
+            )],
+            "{writer}"
+        );
+    }
+}
+
+#[test]
+fn a_size_too_large_for_the_octal_field_keeps_a_matching_size_record() {
+    let mut header = tar::Header::new_ustar();
+    header.set_size(0);
+    let canonical = crate::canonical::CanonicalTarHeader {
+        header,
+        pax_extensions: vec![
+            ("size".to_string(), b"1".to_vec()),
+            ("path".to_string(), b"p".to_vec()),
+            ("uname".to_string(), b"u".to_vec()),
+            ("SCHILY.xattr.user.k".to_string(), b"v".to_vec()),
+        ],
+    };
+    let keys = |size| {
+        canonical
+            .emitted_pax_extensions(size)
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(8 * 1024 * 1024 * 1024 - 1).len(), 1);
+    assert_eq!(
+        keys(8 * 1024 * 1024 * 1024),
+        vec![
+            ("SCHILY.xattr.user.k".to_string(), "v".to_string()),
+            ("size".to_string(), "8589934592".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_name_that_is_not_utf8_keeps_its_bytes() {
+    // Go's `archive/tar` writes a name that is not ASCII in a PAX `path` record, and the record
+    // can hold any bytes.
+    let name = b"dir/caf\xe9";
+    let mut pax = format!("{} path=", 8 + name.len() + 1).into_bytes();
+    assert_eq!(pax.len(), 8);
+    pax.extend_from_slice(name);
+    pax.push(b'\n');
+    assert_eq!(pax.len(), 8 + name.len() + 1);
+    let mut local = tar::Header::new_ustar();
+    local.set_path("pax-header").unwrap();
+    local.set_entry_type(EntryType::XHeader);
+    local.set_size(pax.len() as u64);
+    local.set_cksum();
+    let mut entry = tar::Header::new_ustar();
+    entry.set_path("placeholder").unwrap();
+    entry.set_size(3);
+    entry.set_mode(0o644);
+    entry.set_cksum();
+    let mut bytes = Vec::new();
+    for (header, data) in [(&local, pax.as_slice()), (&entry, &b"abc"[..])] {
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(data);
+        bytes.extend(std::iter::repeat_n(0u8, (512 - data.len() % 512) % 512));
+    }
+    bytes.extend(std::iter::repeat_n(0u8, 1024));
+    for (writer, out) in emitted_by_every_writer(|| blob(bytes.clone(), 0)) {
+        assert_eq!(
+            emitted_paths_and_modes(&out),
+            vec![(name.to_vec(), 0o644)],
+            "{writer}"
+        );
+    }
+}
+
+#[test]
+fn a_leading_dot_slash_and_slash_are_stripped_from_the_bytes_of_a_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |b: &[u8]| std::path::Path::new(std::ffi::OsStr::from_bytes(b)).to_path_buf();
+    for (input, want) in [
+        (&b"./caf\xe9"[..], &b"caf\xe9"[..]),
+        (b"/./caf\xe9", b"./caf\xe9"),
+        (b"././a/b", b"a/b"),
+        (b"//a", b"a"),
+        (b"a/./b", b"a/./b"),
+        (b"./", b""),
+    ] {
+        assert_eq!(
+            crate::overlay::normalize_path(&path(input)),
+            path(want),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_pax_record_that_names_or_sizes_an_entry_fails_the_layer() {
+    // The `tar` crate reads the first `path` and `size` record, and Go and `mksquashfs` read the
+    // last. A layer that repeats one would show two different sets of files.
+    for key in ["path", "size"] {
+        let make = || layer_with_records(&[(key, "1".into()), (key, "2".into())], "f", 3, b"abc");
+        let mut out = Vec::new();
+        let err = write_layer_tar(&make(), &mut out)
+            .expect_err(key)
+            .into_error(std::path::Path::new("x"));
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "per-layer, {key}: expected a layer error; got {err:?}"
+        );
+        let work = TempDir::new().unwrap();
+        let (rx, total) = helpers::channel(vec![make()]);
+        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
+            .expect_err(key);
+        assert!(
+            matches!(err, Error::Layer { index: 0, .. }),
+            "merged, {key}: expected a layer error; got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_record_that_is_not_repeated_is_still_accepted() {
+    let layer = layer_with_records(&[("path", "dir/f".into())], "f", 3, b"abc");
+    let bytes = layer_tar(&layer);
+    assert_eq!(emitted_entries(&bytes)[0].0, "dir/f");
+}
+
+/// The header and data blocks of an entry that has a raw name, in the GNU format, so the name
+/// is in the header and not in a PAX record. `link` is the link target of a link.
+fn raw_entry(name: &[u8], kind: EntryType, link: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.as_mut_bytes()[0..name.len()].copy_from_slice(name);
+    header.as_mut_bytes()[157..157 + link.len()].copy_from_slice(link);
+    header.set_cksum();
+    let mut bytes = header.as_bytes().to_vec();
+    bytes.extend_from_slice(data);
+    bytes.extend(std::iter::repeat_n(0u8, (512 - data.len() % 512) % 512));
+    bytes
+}
+
+fn raw_layer(entries: &[Vec<u8>], index: usize) -> LayerBlob {
+    let mut bytes = entries.concat();
+    bytes.extend(std::iter::repeat_n(0u8, 1024));
+    blob(bytes, index)
+}
+
+/// The raw path, type and link target of each entry that a writer emitted.
+fn emitted_raw_entries(tar_bytes: &[u8]) -> Vec<(Vec<u8>, EntryType, Option<Vec<u8>>)> {
+    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    archive
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.path_bytes().into_owned(),
+                e.header().entry_type(),
+                e.link_name_bytes().map(|l| l.into_owned()),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_hard_link_to_a_name_that_is_not_utf8_still_resolves() {
+    // GNU tar keeps the raw name in the header. The file keeps its bytes, so the link has to name
+    // the same bytes, or `mksquashfs` drops the link with `Could not resolve hardlink`.
+    let make = || {
+        raw_layer(
+            &[
+                raw_entry(b"caf\xe9", EntryType::Regular, b"", b"abc"),
+                raw_entry(b"l", EntryType::Link, b"caf\xe9", b""),
+                raw_entry(b"m\xe9", EntryType::Link, b"caf\xe9", b""),
+            ],
+            0,
+        )
+    };
+    for (writer, bytes) in emitted_by_every_writer(make) {
+        let entries = emitted_raw_entries(&bytes);
+        let link = |name: &[u8]| entries.iter().find(|(p, ..)| p == name).cloned();
+        assert_eq!(
+            link(b"l").map(|(_, t, l)| (t, l)),
+            Some((EntryType::Link, Some(b"caf\xe9".to_vec()))),
+            "{writer}"
+        );
+        assert_eq!(
+            link(b"m\xe9").map(|(_, t, l)| (t, l)),
+            Some((EntryType::Link, Some(b"caf\xe9".to_vec()))),
+            "{writer}"
+        );
+        assert!(link(b"caf\xe9").is_some(), "{writer}");
+    }
+    assert_eq!(squashfs_paths(make()).await.len(), 3);
+}
+
+#[test]
+fn a_whiteout_of_a_name_that_is_not_utf8_hides_that_name() {
+    // The per-layer writer: the whiteout becomes a character device with the raw name.
+    let layer = raw_layer(
+        &[raw_entry(b".wh.caf\xe9", EntryType::Regular, b"", b"")],
+        0,
+    );
+    let entries = emitted_raw_entries(&layer_tar(&layer));
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(p, t, _)| (p.clone(), *t))
+            .collect::<Vec<_>>(),
+        vec![(b"caf\xe9".to_vec(), EntryType::Char)]
+    );
+
+    // The merge: it removes the raw name, and not another name that differs in the invalid byte.
+    let lower = raw_layer(
+        &[
+            raw_entry(b"a\xe8", EntryType::Regular, b"", b"1"),
+            raw_entry(b"a\xe9", EntryType::Regular, b"", b"2"),
+        ],
+        0,
+    );
+    let upper = raw_layer(&[raw_entry(b".wh.a\xe9", EntryType::Regular, b"", b"")], 1);
+    let merged = helpers::merge(vec![lower, upper]);
+    let paths: Vec<Vec<u8>> = emitted_raw_entries(&merged)
+        .into_iter()
+        .map(|(p, ..)| p)
+        .collect();
+    assert_eq!(paths, vec![b"a\xe8".to_vec()]);
 }
 
 #[test]
@@ -462,18 +810,6 @@ fn emitted_paths_and_modes(tar_bytes: &[u8]) -> Vec<(Vec<u8>, u32)> {
         .collect()
 }
 
-/// The tar that each writer emits for a layer: the per-layer writer and the merged tar sink.
-fn emitted_by_both_writers(make: impl Fn() -> LayerBlob) -> Vec<(&'static str, Vec<u8>)> {
-    let work = TempDir::new().unwrap();
-    let merged = work.path().join("merged.tar");
-    let (rx, total) = channel_of(vec![make()]);
-    crate::tar::write_tar_with_progress(rx, total, &merged, None).unwrap();
-    vec![
-        ("per-layer", layer_tar(&make())),
-        ("merged", std::fs::read(&merged).unwrap()),
-    ]
-}
-
 #[tokio::test]
 async fn a_mode_with_a_file_type_bit_cannot_hide_entries_in_a_regular_file() {
     // `mksquashfs` ORs the mode into the type, so a regular entry with the mode of a directory,
@@ -486,7 +822,7 @@ async fn a_mode_with_a_file_type_bit_cannot_hide_entries_in_a_regular_file() {
         header.set_mode(mode);
         header.set_cksum();
         let make = || one_entry_layer(&header, &smuggled_entry());
-        for (writer, bytes) in emitted_by_both_writers(make) {
+        for (writer, bytes) in emitted_by_every_writer(make) {
             assert_eq!(
                 emitted_paths_and_modes(&bytes),
                 vec![(b"f".to_vec(), 0o644)],
@@ -540,7 +876,7 @@ fn the_special_permission_bits_of_a_mode_are_kept() {
     header.set_size(0);
     header.set_mode(0o104755);
     header.set_cksum();
-    for (writer, bytes) in emitted_by_both_writers(|| one_entry_layer(&header, b"")) {
+    for (writer, bytes) in emitted_by_every_writer(|| one_entry_layer(&header, b"")) {
         assert_eq!(
             emitted_paths_and_modes(&bytes),
             vec![(b"suid".to_vec(), 0o4755)],

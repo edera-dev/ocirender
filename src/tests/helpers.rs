@@ -1,10 +1,12 @@
 //! Shared test helpers for integration and regression tests.
 #![allow(dead_code)]
 
+use crate::LayerItem;
 use crate::canonical::CanonicalTarHeader;
 use crate::image::LayerBlob;
 use crate::overlay::normalize_path;
 use std::io::{Cursor, Write};
+use std::sync::mpsc;
 use tar::{Archive, Builder, EntryType, Header};
 
 // ─── LayerBuilder ────────────────────────────────────────────────────────────
@@ -564,4 +566,58 @@ pub fn layer_with_headers(headers: &[(u8, Vec<u8>)]) -> LayerBlob {
     dir.set_cksum();
     builder.append(&dir, std::io::empty()).unwrap();
     blob(builder.into_inner().unwrap(), 0)
+}
+
+/// A layer of one entry that has a local PAX header with `records` ahead of it. The entry's header
+/// says `header_size` and `data` follows it, whatever the records say.
+pub fn layer_with_records(
+    records: &[(&str, String)],
+    name: &str,
+    header_size: u64,
+    data: &[u8],
+) -> LayerBlob {
+    fn push(buf: &mut Vec<u8>, header: &tar::Header, data: &[u8]) {
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend_from_slice(data);
+        buf.extend(std::iter::repeat_n(0u8, (512 - data.len() % 512) % 512));
+    }
+    let mut pax = Vec::new();
+    for (key, value) in records {
+        let rest = format!(" {key}={value}\n");
+        let mut len = rest.len() + 1;
+        loop {
+            let record = format!("{len}{rest}");
+            if record.len() == len {
+                pax.extend_from_slice(record.as_bytes());
+                break;
+            }
+            len = record.len();
+        }
+    }
+    let mut local = tar::Header::new_ustar();
+    local.set_path("pax-header").unwrap();
+    local.set_entry_type(tar::EntryType::XHeader);
+    local.set_size(pax.len() as u64);
+    local.set_cksum();
+    let mut entry = tar::Header::new_ustar();
+    entry.set_path(name).unwrap();
+    entry.set_entry_type(tar::EntryType::Regular);
+    entry.set_size(header_size);
+    entry.set_mode(0o644);
+    entry.set_cksum();
+    let mut bytes = Vec::new();
+    push(&mut bytes, &local, &pax);
+    push(&mut bytes, &entry, data);
+    bytes.extend(std::iter::repeat_n(0u8, 1024));
+    blob(bytes, 0)
+}
+
+/// A channel already holding `layers`, as the sinks take them.
+pub fn channel(layers: Vec<LayerBlob>) -> (mpsc::Receiver<LayerItem>, usize) {
+    let total = layers.len();
+    let (tx, rx) = mpsc::channel();
+    for layer in layers {
+        tx.send(Ok(layer)).unwrap();
+    }
+    (rx, total)
 }
