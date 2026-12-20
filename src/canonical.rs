@@ -25,6 +25,7 @@
 
 use std::io;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 
@@ -62,6 +63,24 @@ pub struct CanonicalTarHeader {
     /// PAX extended header key-value pairs, in the order they appeared in the
     /// archive.  Values are raw bytes; keys are always valid UTF-8 per spec.
     pub pax_extensions: Vec<(String, Vec<u8>)>,
+}
+
+/// Fail on an entry that `mksquashfs` would read as a directory and then read its data as entries.
+///
+/// A path that ends in `/` makes `mksquashfs` read the entry as a directory. A directory has no
+/// data, so only an entry that is not a directory and has data fails. A sparse file or a hard
+/// link that a whiteout leaves to become a regular file can reach the writer with such a path.
+fn check_path_to_write(path: &Path, kind: EntryType, size: u64) -> io::Result<()> {
+    if size > 0 && !kind.is_dir() && path.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "entry {} is not a directory but its path ends in a slash and it has data",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl CanonicalTarHeader {
@@ -243,6 +262,12 @@ impl CanonicalTarHeader {
             gnu.uname.fill(0);
             gnu.gname.fill(0);
         }
+        // `mksquashfs` ORs the mode into the type of the entry, so a mode with a file type bit
+        // can make a regular entry a socket and make it read the data as more entries. The type
+        // comes from the type flag, and the mode holds only the permission bits.
+        if let Ok(mode) = header.mode() {
+            header.set_mode(mode & 0o7777);
+        }
         header
     }
 
@@ -349,6 +374,7 @@ impl CanonicalTarHeader {
             builder.append_pax_extensions(pax.map(|(k, v)| (k.as_str(), v.as_slice())))?;
         }
         let mut header = self.header_for_emit();
+        check_path_to_write(path, header.entry_type(), header.size()?)?;
         builder.append_data(&mut header, path, data)?;
         Ok(())
     }

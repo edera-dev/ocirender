@@ -149,9 +149,38 @@ fn open_entry<'e, R: Read>(
     };
     let path = normalize_path(&raw_path);
     reject_metadata_entry(blob, &canonical, &path)?;
+    // The writers write the permission bits of the mode. `mksquashfs` reads two forms of the field
+    // that the `tar` crate refuses, a base-256 number and digits followed by other bytes, and it
+    // ORs the result into the type of the entry. Go reads the first form too. So a field that
+    // the `tar` crate can't parse fails the layer, and the writers never copy it.
+    canonical.header.mode().map_err(|e| {
+        layer_error(
+            blob,
+            format!(
+                "entry {} has a mode that is not an octal number",
+                path.display()
+            ),
+            e,
+        )
+    })?;
+    // The checks that follow are about what the writers emit, so they read the entry after a PAX
+    // sparse file has become a regular file under its real path and at its expanded size.
+    if let Some(sparse) = &pax_sparse {
+        sparse.rewrite_header(&mut canonical);
+    }
+    let size = canonical
+        .header
+        .size()
+        .map_err(|e| layer_error(blob, "reading entry size", e))?;
+    reject_data_of_non_file(
+        blob,
+        canonical.entry_type(),
+        &path,
+        size,
+        path.to_string_lossy().ends_with('/'),
+    )?;
     let data: Box<dyn Read + 'e> = match pax_sparse {
         Some(sparse) => {
-            sparse.rewrite_header(&mut canonical);
             let data = sparse.expand(entry).map_err(|e| {
                 layer_error(blob, format!("expanding sparse file {}", path.display()), e)
             })?;
@@ -426,6 +455,44 @@ fn reject_metadata_entry(
             "entry {} has the type flag {:?}, which holds no file",
             path.display(),
             kind.as_byte() as char
+        ),
+        io::Error::from(io::ErrorKind::InvalidData),
+    ))
+}
+
+/// Fail on an entry that has data after its header but is not a regular file.
+///
+/// The `tar` crate reads `size` bytes after every entry, and the writers copy them. `mksquashfs`
+/// reads data only for a regular file, so it reads those bytes as more entries. That covers a
+/// directory, a link, a device or a FIFO, and a regular entry whose path ends in `/`, which
+/// `mksquashfs` makes a directory. Go's `archive/tar` reads no data for the first kinds, so a
+/// layer from a usual build tool has none, and a runtime would read these bytes as entries too.
+/// The layer reads one way here and another way there, so it fails.
+fn reject_data_of_non_file(
+    blob: &LayerBlob,
+    kind: EntryType,
+    path: &Path,
+    size: u64,
+    path_ends_in_slash: bool,
+) -> Result<(), MergeError> {
+    let holds_no_data = matches!(
+        kind,
+        EntryType::Directory
+            | EntryType::Symlink
+            | EntryType::Link
+            | EntryType::Char
+            | EntryType::Block
+            | EntryType::Fifo
+    ) || (path_ends_in_slash
+        && matches!(kind, EntryType::Regular | EntryType::Continuous));
+    if size == 0 || !holds_no_data {
+        return Ok(());
+    }
+    Err(layer_error(
+        blob,
+        format!(
+            "entry {} is not a regular file but has {size} bytes of data",
+            path.display()
         ),
         io::Error::from(io::ErrorKind::InvalidData),
     ))
