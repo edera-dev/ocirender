@@ -378,6 +378,117 @@ fn a_size_too_large_for_the_octal_field_keeps_a_matching_size_record() {
     );
 }
 
+/// The type flags of the blocks of an emitted tar that start an entry, found by walking it with
+/// the sizes of the headers, and the PAX records of the first `x` header.
+fn walk_blocks(bytes: &[u8]) -> (Vec<u8>, String) {
+    let mut flags = Vec::new();
+    let mut records = String::new();
+    let mut at = 0;
+    while at + 512 <= bytes.len() && bytes[at..at + 512].iter().any(|b| *b != 0) {
+        let header = tar::Header::from_byte_slice(&bytes[at..at + 512]);
+        let flag = header.as_bytes()[156];
+        flags.push(flag);
+        // A header that claims more than is there, like the one in the tests, has no data.
+        let size = if flag == b'x' || flag == b'L' {
+            header.size().unwrap() as usize
+        } else {
+            0
+        };
+        if flag == b'x' && records.is_empty() {
+            records = String::from_utf8_lossy(&bytes[at + 512..at + 512 + size]).into_owned();
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    (flags, records)
+}
+
+#[test]
+fn a_large_entry_under_a_long_path_has_no_long_name_entry_after_its_size_record() {
+    // `mksquashfs` takes the size record of a PAX header for the long-name entry that follows it.
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(EntryType::Regular);
+    header.set_size(8 * 1024 * 1024 * 1024);
+    header.set_mode(0o644);
+    header.set_path("placeholder").unwrap();
+    header.set_cksum();
+    let canonical = crate::canonical::CanonicalTarHeader {
+        header,
+        pax_extensions: vec![("SCHILY.xattr.user.k".to_string(), b"v".to_vec())],
+    };
+    let long = format!("{}file", "dir/".repeat(40));
+    for (path, has_path_record) in [(long.as_str(), true), ("short", false)] {
+        let mut builder = tar::Builder::new(Vec::new());
+        // The data is short on purpose: the size is not 8 GiB of data in a test.
+        canonical
+            .write_to_tar(std::path::Path::new(path), std::io::empty(), &mut builder)
+            .unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let (flags, records) = walk_blocks(&bytes);
+        assert_eq!(flags[0], b'x', "{path}: a PAX header comes first");
+        assert_eq!(
+            flags.get(1),
+            Some(&b'0'),
+            "{path}: the file header follows it, with no long-name entry; got {flags:?}"
+        );
+        assert!(records.contains(" size=8589934592\n"), "{records}");
+        assert!(records.contains(" SCHILY.xattr.user.k=v\n"), "{records}");
+        assert_eq!(
+            records.contains(&format!(" path={path}\n")),
+            has_path_record,
+            "{path}: {records}"
+        );
+    }
+}
+
+#[test]
+fn a_path_with_a_nul_byte_is_not_written() {
+    use std::os::unix::ffi::OsStrExt;
+    // `mksquashfs` reads `x\0y` as `x`. The tar crate refuses the path, but the writer of an entry
+    // of 8 GiB or more fills the name field itself.
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"x\0y"));
+    for size in [1, 8 * 1024 * 1024 * 1024] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_path("placeholder").unwrap();
+        header.set_cksum();
+        let canonical = crate::canonical::CanonicalTarHeader {
+            header,
+            pax_extensions: vec![],
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        let err = canonical
+            .write_to_tar(path, std::io::empty(), &mut builder)
+            .unwrap_err();
+        assert!(err.to_string().contains("NUL"), "size {size}: {err}");
+        let written = builder.into_inner().unwrap();
+        assert!(
+            written.iter().all(|b| *b == 0),
+            "size {size}: no entry is written"
+        );
+
+        let err = canonical
+            .write_hardlink_to_tar(
+                path,
+                std::path::Path::new("t"),
+                &mut tar::Builder::new(Vec::new()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("NUL"), "link, size {size}: {err}");
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    let header = tar::Header::new_gnu();
+    let canonical = crate::canonical::CanonicalTarHeader {
+        header,
+        pax_extensions: vec![],
+    };
+    let err = canonical
+        .write_hardlink_to_tar(std::path::Path::new("l"), path, &mut builder)
+        .unwrap_err();
+    assert!(err.to_string().contains("NUL"), "target: {err}");
+}
+
 #[test]
 fn a_name_that_is_not_utf8_keeps_its_bytes() {
     // Go's `archive/tar` writes a name that is not ASCII in a PAX `path` record, and the record
@@ -727,7 +838,7 @@ fn a_sparse_file_named_like_a_directory_cannot_hide_entries_in_it() {
         "per-layer: expected a layer error; got {err:?}"
     );
     let work = TempDir::new().unwrap();
-    let (rx, total) = channel_of(vec![make()]);
+    let (rx, total) = helpers::channel(vec![make()]);
     let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
         .expect_err("merged");
     assert!(
