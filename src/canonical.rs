@@ -77,6 +77,65 @@ pub struct CanonicalTarHeader {
     pub pax_extensions: Vec<(String, Vec<u8>)>,
 }
 
+/// The bytes of a header that `mksquashfs` reads as the USTAR prefix.
+const PREFIX_FIELD: std::ops::Range<usize> = 345..500;
+
+/// Whether Go's `archive/tar` parses `field`, a numeric field of a header, without an error.
+///
+/// This follows `parseNumeric` and `parseOctal`. A field with the high bit set in its first byte
+/// is a base-256 number, and an overflow is an error. Any other field is octal: spaces and NULs
+/// at both ends don't count, an empty field is zero, and the digits end at the first NUL.
+fn go_parses_numeric(field: &[u8]) -> bool {
+    if field.first().is_some_and(|c| c & 0x80 != 0) {
+        let invert = if field[0] & 0x40 != 0 { 0xff } else { 0x00 };
+        let mut x: u64 = 0;
+        for (i, c) in field.iter().enumerate() {
+            let mut c = c ^ invert;
+            if i == 0 {
+                c &= 0x7f;
+            }
+            if x >> 56 > 0 {
+                return false;
+            }
+            x = x << 8 | u64::from(c);
+        }
+        return x >> 63 == 0;
+    }
+    let is_pad = |c: &u8| *c == b' ' || *c == 0;
+    let start = field.iter().position(|c| !is_pad(c));
+    let Some(start) = start else {
+        return true;
+    };
+    let end = field.iter().rposition(|c| !is_pad(c)).unwrap_or(start) + 1;
+    let digits = &field[start..end];
+    let digits = &digits[..digits.iter().position(|c| *c == 0).unwrap_or(digits.len())];
+    digits.iter().all(|c| (b'0'..=b'7').contains(c))
+}
+
+/// The USTAR prefix that an old GNU header holds, if it holds one.
+///
+/// Go before 1.8 wrote the prefix of a long path in a GNU header, over the access and change
+/// times, which Go leaves unused. Go reads these bytes as a prefix when the times don't parse
+/// and the bytes look like ASCII, and `mksquashfs` reads them as one always. The `tar` crate
+/// reads only the name, so the merge would check another path than `mksquashfs` stores. A V7
+/// header has no prefix for Go, and a USTAR header has its prefix read by the `tar` crate.
+///
+/// Go parses a time field only when its first byte isn't NUL.
+pub(crate) fn legacy_prefix(header: &Header) -> Option<Vec<u8>> {
+    header.as_gnu()?;
+    let field = &header.as_bytes()[PREFIX_FIELD];
+    // The access time is the first 12 bytes, and the change time the next 12.
+    let times_parse = [&field[..12], &field[12..24]]
+        .iter()
+        .all(|b| b[0] == 0 || go_parses_numeric(b));
+    if times_parse {
+        return None;
+    }
+    let end = field.iter().position(|c| *c == 0).unwrap_or(field.len());
+    let prefix = &field[..end];
+    (!prefix.is_empty() && prefix.is_ascii()).then(|| prefix.to_vec())
+}
+
 /// Fail on a path that `mksquashfs` would read as another path than the one the merge checked.
 ///
 /// - A NUL ends the path for `mksquashfs`, so `x\0y` becomes `x`. The `tar` crate refuses such a
@@ -279,8 +338,11 @@ impl CanonicalTarHeader {
     /// - `uname`/`gname`: see [`OWNER_NAME_PAX_KEYS`].
     fn header_for_emit(&self) -> Header {
         let mut header = self.header.clone();
+        // Bytes 345 to 500 hold the USTAR prefix. `mksquashfs` reads them as one whatever the
+        // magic is, and in a GNU or V7 header they hold other fields or nothing. The path is
+        // written whole, so they stay clear.
+        header.as_mut_bytes()[PREFIX_FIELD].fill(0);
         if let Some(ustar) = header.as_ustar_mut() {
-            ustar.prefix.fill(0);
             ustar.uname.fill(0);
             ustar.gname.fill(0);
         } else if let Some(gnu) = header.as_gnu_mut() {
