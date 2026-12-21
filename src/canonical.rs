@@ -77,13 +77,23 @@ pub struct CanonicalTarHeader {
     pub pax_extensions: Vec<(String, Vec<u8>)>,
 }
 
-/// Fail on an entry that `mksquashfs` would read as a directory and then read its data as entries.
+/// Fail on a path that `mksquashfs` would read as another path than the one the merge checked.
 ///
-/// A path that ends in `/` makes `mksquashfs` read the entry as a directory. A directory has no
-/// data, so only an entry that is not a directory and has data fails. A sparse file or a hard
-/// link that a whiteout leaves to become a regular file can reach the writer with such a path.
+/// - A NUL ends the path for `mksquashfs`, so `x\0y` becomes `x`. The `tar` crate refuses such a
+///   path, but the writer of an entry of 8 GiB or more fills the name field itself.
+/// - A path that ends in `/` makes `mksquashfs` read an entry as a directory, and it reads the
+///   data of that entry as more entries. A directory has no data, so only an entry that is not
+///   a directory and has data fails. A sparse file or a hard link that a whiteout leaves to
+///   become a regular file can reach the writer with such a path.
 fn check_path_to_write(path: &Path, kind: EntryType, size: u64) -> io::Result<()> {
-    if size > 0 && !kind.is_dir() && path.as_os_str().as_bytes().ends_with(b"/") {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} contains a NUL byte", path.display()),
+        ));
+    }
+    if size > 0 && !kind.is_dir() && bytes.ends_with(b"/") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -309,6 +319,8 @@ impl CanonicalTarHeader {
         target_path: &Path,
         builder: &mut Builder<W>,
     ) -> io::Result<()> {
+        check_path_to_write(link_path, EntryType::Link, 0)?;
+        check_path_to_write(target_path, EntryType::Link, 0)?;
         let link_bytes = link_path.as_os_str().as_bytes();
         let target_bytes = target_path.as_os_str().as_bytes();
 
@@ -389,11 +401,30 @@ impl CanonicalTarHeader {
         let mut header = self.header_for_emit();
         let size = header.size()?;
         check_path_to_write(path, header.entry_type(), size)?;
-        let pax = self.emitted_pax_extensions(size);
-        if !pax.is_empty() {
-            builder.append_pax_extensions(pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+        let mut pax = self.emitted_pax_extensions(size);
+        if size < OCTAL_SIZE_LIMIT {
+            if !pax.is_empty() {
+                builder
+                    .append_pax_extensions(pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+            }
+            builder.append_data(&mut header, path, data)?;
+            return Ok(());
         }
-        builder.append_data(&mut header, path, data)?;
+
+        // A `size` record goes ahead of the entry. `append_data` would write a long path as a
+        // GNU long-name entry after it, and `mksquashfs` would take the size for that entry.
+        // The path goes in a PAX record, like the path of a hard link.
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.len() > 100 {
+            pax.push(("path".to_string(), path_bytes.to_vec()));
+        }
+        builder.append_pax_extensions(pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+        let name = &mut header.as_mut_bytes()[0..100];
+        name.fill(0);
+        let len = path_bytes.len().min(100);
+        name[..len].copy_from_slice(&path_bytes[..len]);
+        header.set_cksum();
+        builder.append(&header, data)?;
         Ok(())
     }
 
