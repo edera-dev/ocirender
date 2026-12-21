@@ -36,14 +36,14 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     io::{self, Read, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
 use tar::{Builder, EntryType};
 
 use crate::{
     LayerItem, PackerProgress,
-    canonical::CanonicalTarHeader,
+    canonical::{CanonicalTarHeader, legacy_prefix},
     error::Error,
     image::LayerBlob,
     layers::open_layer,
@@ -145,10 +145,27 @@ fn open_entry<'e, R: Read>(
         .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
     let raw_path = match pax_sparse.as_ref().and_then(PaxSparse::name) {
         Some(name) => name.to_path_buf(),
-        None => entry
-            .path()
-            .map_err(|e| layer_error(blob, "reading entry path", e))?
-            .into_owned(),
+        None => {
+            let path = entry
+                .path()
+                .map_err(|e| layer_error(blob, "reading entry path", e))?
+                .into_owned();
+            // `mksquashfs` and Go's `archive/tar` read an old GNU header that Go wrote before
+            // 1.8 with a USTAR prefix in bytes 345 to 500. The `tar` crate doesn't.
+            let named_by_header = entry.path_bytes() == canonical.header.path_bytes()
+                && !canonical.pax_extensions.iter().any(|(k, _)| k == "path");
+            match named_by_header
+                .then(|| legacy_prefix(&canonical.header))
+                .flatten()
+            {
+                Some(mut prefix) => {
+                    prefix.push(b'/');
+                    prefix.extend_from_slice(path.as_os_str().as_bytes());
+                    PathBuf::from(std::ffi::OsString::from_vec(prefix))
+                }
+                None => path,
+            }
+        }
     };
     let path = normalize_path(&raw_path);
     reject_metadata_entry(blob, &canonical, &path)?;

@@ -545,6 +545,74 @@ fn a_leading_dot_slash_and_slash_are_stripped_from_the_bytes_of_a_path() {
     }
 }
 
+/// A GNU header for a regular file `name` of 3 bytes, with `field` at byte 345, where the access
+/// and change times are, and where `mksquashfs` reads a USTAR prefix.
+fn header_with_bytes_at_345(name: &str, field: &[u8], old: bool) -> tar::Header {
+    let mut header = if old {
+        tar::Header::new_old()
+    } else {
+        tar::Header::new_gnu()
+    };
+    header.set_path(name).unwrap();
+    header.set_size(3);
+    header.set_mode(0o644);
+    header.as_mut_bytes()[345..345 + field.len()].copy_from_slice(field);
+    header.set_cksum();
+    header
+}
+
+fn gnu_entry_with_bytes_at_345(name: &str, field: &[u8], old: bool) -> LayerBlob {
+    one_entry_layer(&header_with_bytes_at_345(name, field, old), b"abc")
+}
+
+#[tokio::test]
+async fn the_bytes_after_the_name_of_a_gnu_or_v7_header_cannot_move_the_entry() {
+    // `mksquashfs` reads bytes 345 to 500 as the USTAR prefix whatever the magic is. Go reads them
+    // as one only in a GNU header, when the access or change time doesn't parse and the bytes are
+    // ASCII. A time field is parsed only when its first byte isn't NUL.
+    // (field, old header, the path that the merge, Go and the image agree on)
+    let valid_times_then_prefix = [&b"  1234567 \0\0"[..], &[0u8; 12], b"etc\0"].concat();
+    let cases: [(&[u8], bool, &str); 7] = [
+        // Valid access and change times: no prefix.
+        (b"00000000000\x0000000000000\0", false, "x"),
+        // Valid times padded with spaces, and a prefix after them: no prefix.
+        (&valid_times_then_prefix, false, "x"),
+        // The first byte of the change time is NUL, so Go doesn't parse it, whatever follows: no
+        // prefix.
+        (b"00000000000\0\0junk\0", false, "x"),
+        // Not times, and not ASCII: Go reads no prefix. The bytes have to be gone.
+        (b"\xff\xfeetc\0", false, "x"),
+        // A V7 header has no prefix for Go. The bytes have to be gone.
+        (b"etc\0", true, "x"),
+        // Not times, and ASCII: Go before 1.8 wrote a prefix here, and Go reads it as one.
+        (b"etc\0", false, "etc/x"),
+        // A time field with a space inside a number is not a number to Go. The prefix is the
+        // text up to the first NUL.
+        (b"1 a\0", false, "1 a/x"),
+    ];
+    for (field, old, want) in cases {
+        let make = || gnu_entry_with_bytes_at_345("x", field, old);
+        for (writer, bytes) in emitted_by_every_writer(make) {
+            assert_eq!(
+                emitted_paths_and_modes(&bytes),
+                vec![(want.as_bytes().to_vec(), 0o644)],
+                "{writer}: {field:?}"
+            );
+            assert!(
+                bytes[345..500].iter().all(|b| *b == 0),
+                "{writer}: {field:?}: the prefix bytes of the emitted header are clear"
+            );
+        }
+        let paths = squashfs_paths(make()).await;
+        let mut want_paths: Vec<String> = Vec::new();
+        if let Some((dir, _)) = want.split_once('/') {
+            want_paths.push(dir.to_string());
+        }
+        want_paths.push(want.to_string());
+        assert_eq!(paths, want_paths, "{field:?}");
+    }
+}
+
 #[test]
 fn a_repeated_pax_record_that_names_or_sizes_an_entry_fails_the_layer() {
     // The `tar` crate reads the first `path` and `size` record, and Go and `mksquashfs` read the
