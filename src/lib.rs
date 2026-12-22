@@ -4,6 +4,10 @@
 //! archives, or extracted directories by merging the image's layer tarballs
 //! directly, without extracting them to intermediate disk storage.
 //!
+//! The merge keeps the contents of replaced and removed files for hard links
+//! that may need them. Past 64 MiB, these go to anonymous temporary files next
+//! to the layer blobs, or in the system temporary directory.
+//!
 //! # Concepts
 //!
 //! An OCI image is a stack of compressed tar archives (layers). Converting an

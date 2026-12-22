@@ -2,7 +2,8 @@
 //!
 //! Spawns `mksquashfs` as a subprocess and streams the merged tar directly
 //! into its stdin via a pipe, producing a squashfs filesystem image without
-//! writing any intermediate files to disk.
+//! writing an intermediate tar file to disk. The merge can use temporary files
+//! for the contents of replaced and removed files (see the crate documentation).
 //!
 //! `mksquashfs` ≥ 4.6 is required for correct `-tar` stdin support.
 

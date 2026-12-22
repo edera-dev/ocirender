@@ -17,8 +17,14 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::canonical::CanonicalTarHeader;
@@ -169,6 +175,205 @@ impl EmittedPathTracker {
     }
 }
 
+// ─── SuppressedFile ──────────────────────────────────────────────────────────
+
+/// The most memory that the contents of suppressed files hold at once, in bytes.
+///
+/// A file that doesn't fit goes to disk. The limit is for all suppressed files of a merge
+/// together, because a layer can hold many small files that each fit.
+pub(crate) const MAX_SUPPRESSED_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many bytes of a suppressed file the merge reads at a time.
+const SUPPRESSED_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Where the contents of a suppressed file are.
+#[derive(Debug)]
+enum Storage {
+    Memory(Vec<u8>),
+    Disk {
+        file: Arc<File>,
+        offset: u64,
+        len: u64,
+    },
+}
+
+/// The contents of a suppressed regular file, kept for a hard link that the merge promotes.
+///
+/// The contents are in memory while the memory of all suppressed files together stays under the
+/// limit of the tracker. When they don't, they are a range of an anonymous temporary file, which
+/// all suppressed files of a layer share, so the number of files doesn't change how many file
+/// descriptors the merge holds.
+#[derive(Debug)]
+pub struct SuppressedFile {
+    storage: Storage,
+    /// The bytes of memory that all suppressed files hold, which this file adds to.
+    memory_in_use: Arc<AtomicU64>,
+}
+
+impl SuppressedFile {
+    /// The number of bytes that the file holds in memory.
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        match &self.storage {
+            Storage::Memory(bytes) => bytes.len() as u64,
+            Storage::Disk { .. } => 0,
+        }
+    }
+
+    /// The bytes of memory that the file has allocated, which the limit has to account for.
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        match &self.storage {
+            Storage::Memory(bytes) => bytes.capacity() as u64,
+            Storage::Disk { .. } => 0,
+        }
+    }
+
+    /// The temporary file that holds the contents, when they are on disk.
+    #[cfg(test)]
+    pub(crate) fn disk_file(&self) -> Option<&Arc<File>> {
+        match &self.storage {
+            Storage::Memory(_) => None,
+            Storage::Disk { file, .. } => Some(file),
+        }
+    }
+
+    /// A reader over the contents, from the start. Each call starts again, and readers don't
+    /// share a position.
+    pub fn reader(&self) -> Box<dyn Read + '_> {
+        match &self.storage {
+            Storage::Memory(bytes) => Box::new(bytes.as_slice()),
+            Storage::Disk { file, offset, len } => Box::new(FileRange {
+                file,
+                position: *offset,
+                end: *offset + *len,
+            }),
+        }
+    }
+}
+
+impl Drop for SuppressedFile {
+    fn drop(&mut self) {
+        if let Storage::Memory(bytes) = &self.storage {
+            self.memory_in_use
+                .fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Reads a range of a file with `read_at`, so that it needs no shared seek position.
+struct FileRange<'a> {
+    file: &'a File,
+    position: u64,
+    end: u64,
+}
+
+impl Read for FileRange<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = (self.end - self.position).min(buf.len() as u64) as usize;
+        let n = self.file.read_at(&mut buf[..max], self.position)?;
+        if n == 0 && max != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+/// Why the merge could not keep the contents of a suppressed file.
+#[derive(Debug)]
+pub enum SuppressError {
+    /// The contents could not be read from the layer.
+    Layer(io::Error),
+    /// The temporary file could not be created or written.
+    TempFile(io::Error),
+}
+
+/// The directory for the temporary files of the layer at `layer`.
+///
+/// It's the directory of the layer, which is on a disk that has room for layers.
+fn spill_dir(layer: &Path) -> &Path {
+    match layer.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// A temporary file that suppressed files share.
+#[derive(Debug)]
+struct SpillFile {
+    file: Arc<File>,
+    /// Where the next suppressed file starts.
+    end: u64,
+}
+
+impl SpillFile {
+    /// Create an anonymous temporary file in `dir`, or in the temporary directory of the system
+    /// when `dir` doesn't take one.
+    ///
+    /// The directory of the system is the second choice, because it is often a `tmpfs`, where a
+    /// file uses memory.
+    fn create(dir: &Path) -> io::Result<Self> {
+        let file = tempfile::tempfile_in(dir).or_else(|_| tempfile::tempfile())?;
+        Ok(Self {
+            file: Arc::new(file),
+            end: 0,
+        })
+    }
+
+    /// Append the contents of `file`, and return where they are now.
+    fn append(&mut self, file: &SuppressedFile) -> io::Result<Storage> {
+        let mut reader = file.reader();
+        let mut chunk = vec![0u8; SUPPRESSED_CHUNK_BYTES];
+        let offset = self.end;
+        let mut len = 0;
+        loop {
+            let n = fill(&mut *reader, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            self.write(&chunk[..n], offset + len)?;
+            len += n as u64;
+        }
+        self.finish(offset + len)?;
+        Ok(Storage::Disk {
+            file: Arc::clone(&self.file),
+            offset,
+            len,
+        })
+    }
+
+    /// Start the next suppressed file at `end`, which is where the last one stops.
+    fn finish(&mut self, end: u64) -> io::Result<()> {
+        self.end = end;
+        // A file that ends in a hole has no write that gives it its length.
+        self.file.set_len(end)
+    }
+
+    /// Write `chunk` at `at`. A chunk of zeros stays a hole, so that a sparse file with a large
+    /// hole doesn't fill the disk.
+    fn write(&self, chunk: &[u8], at: u64) -> io::Result<()> {
+        if chunk.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        self.file.write_all_at(chunk, at)
+    }
+}
+
+/// Read from `data` until `buf` is full or the data ends, and return how many bytes it read.
+fn fill(data: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match data.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 // ─── HardLinkTracker ─────────────────────────────────────────────────────────
 
 /// A deferred hardlink whose target is expected to appear in the output.
@@ -214,7 +419,7 @@ pub struct PromotionEntry {
     /// Header and file bytes from the suppressed regular file. `None` until
     /// the suppressed file's content is encountered and attached via
     /// [`HardLinkTracker::note_suppressed_file`].
-    pub file_data: Option<Arc<(CanonicalTarHeader, Vec<u8>)>>,
+    pub file_data: Option<Arc<(CanonicalTarHeader, SuppressedFile)>>,
 }
 
 /// Tracks deferred hardlinks and hardlink promotions across the layer merge.
@@ -230,7 +435,7 @@ pub struct PromotionEntry {
 ///   whiteout. The link path is emitted as a standalone regular file using
 ///   the suppressed target's buffered content. See
 ///   [`HardLinkTracker::record_promotion`] and [`HardLinkTracker::note_suppressed_file`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HardLinkTracker {
     deferred: Vec<HardLinkEntry>,
     promotions: Vec<PromotionEntry>,
@@ -240,7 +445,21 @@ pub struct HardLinkTracker {
     /// data to a promotion immediately when the regular file and its hardlink
     /// appear in the same layer tar. Cleared by
     /// [`end_layer`](HardLinkTracker::end_layer).
-    suppressed_content: HashMap<PathBuf, Arc<(CanonicalTarHeader, Vec<u8>)>>,
+    suppressed_content: HashMap<PathBuf, Arc<(CanonicalTarHeader, SuppressedFile)>>,
+    /// The bytes of memory that the contents of all suppressed files hold.
+    memory_in_use: Arc<AtomicU64>,
+    /// The most that `memory_in_use` may reach.
+    memory_limit: u64,
+    /// Where the suppressed files of the current layer go when they don't fit in memory.
+    spill: Option<SpillFile>,
+    /// The contents on disk that a promotion of an earlier layer still needs.
+    kept: Option<SpillFile>,
+}
+
+impl Default for HardLinkTracker {
+    fn default() -> Self {
+        Self::with_memory_limit(MAX_SUPPRESSED_MEMORY_BYTES)
+    }
 }
 
 impl HardLinkTracker {
@@ -263,7 +482,93 @@ impl HardLinkTracker {
         });
     }
 
-    /// Buffer the header and content of a suppressed regular file.
+    /// A tracker whose suppressed files hold at most `memory_limit` bytes of memory.
+    pub(crate) fn with_memory_limit(memory_limit: u64) -> Self {
+        Self {
+            deferred: Vec::new(),
+            promotions: Vec::new(),
+            suppressed_content: HashMap::new(),
+            memory_in_use: Arc::new(AtomicU64::new(0)),
+            memory_limit,
+            spill: None,
+            kept: None,
+        }
+    }
+
+    /// The bytes of memory that the contents of suppressed files hold now.
+    #[cfg(test)]
+    pub(crate) fn memory_in_use(&self) -> u64 {
+        self.memory_in_use.load(Ordering::Relaxed)
+    }
+
+    /// Read the contents of a suppressed regular file from `data`.
+    ///
+    /// The contents stay in memory while all suppressed files together hold less than the limit
+    /// of the tracker. When the next chunk doesn't fit, the file moves to the temporary file of
+    /// the layer, which is created next to `layer`, the path of the layer blob, and the rest of
+    /// it goes there.
+    pub fn read_suppressed(
+        &mut self,
+        data: &mut dyn Read,
+        layer: &Path,
+    ) -> Result<SuppressedFile, SuppressError> {
+        // Accounting is in `Drop`, so an error part way through releases what the file reserved.
+        let mut file = SuppressedFile {
+            storage: Storage::Memory(Vec::new()),
+            memory_in_use: Arc::clone(&self.memory_in_use),
+        };
+        let mut chunk = vec![0u8; SUPPRESSED_CHUNK_BYTES];
+        loop {
+            let n = fill(data, &mut chunk).map_err(SuppressError::Layer)?;
+            if n == 0 {
+                break;
+            }
+            if let Storage::Memory(bytes) = &mut file.storage {
+                let held = self.memory_in_use.load(Ordering::Relaxed);
+                if held + n as u64 <= self.memory_limit {
+                    self.memory_in_use.fetch_add(n as u64, Ordering::Relaxed);
+                    bytes.extend_from_slice(&chunk[..n]);
+                    continue;
+                }
+                // Move what the file holds to disk, and release its memory.
+                if self.spill.is_none() {
+                    let spill = SpillFile::create(spill_dir(layer));
+                    self.spill = Some(spill.map_err(SuppressError::TempFile)?);
+                }
+                let spill = self.spill.as_ref().expect("created above");
+                let len = bytes.len() as u64;
+                for (i, part) in bytes.chunks(SUPPRESSED_CHUNK_BYTES).enumerate() {
+                    let at = spill.end + (i * SUPPRESSED_CHUNK_BYTES) as u64;
+                    spill.write(part, at).map_err(SuppressError::TempFile)?;
+                }
+                file.storage = Storage::Disk {
+                    file: Arc::clone(&spill.file),
+                    offset: spill.end,
+                    len,
+                };
+                self.memory_in_use.fetch_sub(len, Ordering::Relaxed);
+            }
+            if let Storage::Disk { offset, len, .. } = &mut file.storage {
+                let spill = self.spill.as_ref().expect("the file is on disk");
+                spill
+                    .write(&chunk[..n], *offset + *len)
+                    .map_err(SuppressError::TempFile)?;
+                *len += n as u64;
+            }
+        }
+        match &mut file.storage {
+            Storage::Memory(bytes) => bytes.shrink_to_fit(),
+            Storage::Disk { offset, len, .. } => {
+                let spill = self.spill.as_mut().expect("the file is on disk");
+                spill
+                    .finish(*offset + *len)
+                    .map_err(SuppressError::TempFile)?;
+            }
+        }
+        Ok(file)
+    }
+
+    /// Keep the header and contents of a suppressed regular file.
     ///
     /// Called by the merge engine when a regular file entry is suppressed by a
     /// whiteout. The content is kept because a hardlink to this path may still
@@ -277,12 +582,12 @@ impl HardLinkTracker {
     ///    appearing later in the *same* layer tar can find it via
     ///    [`record_promotion`](HardLinkTracker::record_promotion).
     ///
-    /// Every promotion of the path shares the one copy of the header and content.
+    /// Every promotion of the path shares the one copy of the content.
     pub fn note_suppressed_file(
         &mut self,
         path: PathBuf,
         canonical: CanonicalTarHeader,
-        data: Vec<u8>,
+        data: SuppressedFile,
     ) {
         let file_data = Arc::new((canonical, data));
         for promo in &mut self.promotions {
@@ -325,8 +630,66 @@ impl HardLinkTracker {
     /// cannot reference paths that only exist in newer ones, so the buffer
     /// has no value beyond the layer boundary and clearing it avoids
     /// accumulating memory across layers.
-    pub fn end_layer(&mut self) {
+    ///
+    /// The temporary file of the layer also holds contents that no promotion
+    /// needs, so the ones that a promotion does need move to another file,
+    /// and the disk space of the layer's file is free again. `layer` is the
+    /// path of the layer blob.
+    pub fn end_layer(&mut self, layer: &Path) -> io::Result<()> {
         self.suppressed_content.clear();
+        let Some(spill) = self.spill.take() else {
+            return Ok(());
+        };
+        // By offset in the layer's file, so that promotions that share contents still do.
+        let mut moved: HashMap<u64, Arc<(CanonicalTarHeader, SuppressedFile)>> = HashMap::new();
+        for promo in &mut self.promotions {
+            let Some(data) = &promo.file_data else {
+                continue;
+            };
+            let offset = match &data.1.storage {
+                Storage::Disk { file, offset, .. } if Arc::ptr_eq(file, &spill.file) => *offset,
+                _ => continue,
+            };
+            let kept_data = match moved.get(&offset) {
+                Some(kept_data) => Arc::clone(kept_data),
+                None => {
+                    if self.kept.is_none() {
+                        self.kept = Some(SpillFile::create(spill_dir(layer))?);
+                    }
+                    let kept = self.kept.as_mut().expect("created above");
+                    let file = SuppressedFile {
+                        storage: kept.append(&data.1)?,
+                        memory_in_use: Arc::clone(&self.memory_in_use),
+                    };
+                    let kept_data = Arc::new((data.0.clone(), file));
+                    moved.insert(offset, Arc::clone(&kept_data));
+                    kept_data
+                }
+            };
+            promo.file_data = Some(kept_data);
+        }
+        Ok(())
+    }
+
+    /// Replace a temporary file with one that takes no writes, as a full disk does. `kept`
+    /// picks the file that outlives a layer.
+    #[cfg(test)]
+    pub(crate) fn break_temp_file(&mut self, kept: bool) {
+        let broken = Some(SpillFile {
+            file: Arc::new(File::open("/dev/null").expect("open /dev/null")),
+            end: 0,
+        });
+        if kept {
+            self.kept = broken;
+        } else {
+            self.spill = broken;
+        }
+    }
+
+    /// The promotions recorded so far.
+    #[cfg(test)]
+    pub(crate) fn promotions(&self) -> &[PromotionEntry] {
+        &self.promotions
     }
 
     /// Consume the tracker and return `(deferred, promotions)`, both sorted
