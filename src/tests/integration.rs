@@ -872,3 +872,97 @@ fn test_malformed_pax_sparse_map_is_an_error() {
         );
     }
 }
+
+#[test]
+fn repeated_hardlink_is_recorded_and_written_once() {
+    // The newest layer removes the target of `promoted`, so both kinds of record repeat.
+    let layer0 = LayerBuilder::new()
+        .add_file("kept", b"kept", 0o644)
+        .add_file("removed", b"removed", 0o644)
+        .finish();
+    let mut layer1 = LayerBuilder::new();
+    for _ in 0..3 {
+        layer1 = layer1
+            .add_hardlink("link", "kept")
+            .add_hardlink("promoted", "removed");
+    }
+    let layer2 = LayerBuilder::new().add_whiteout("", "removed").finish();
+    let merged = merge(vec![
+        blob(layer0, 0),
+        blob(layer1.finish(), 1),
+        blob(layer2, 2),
+    ]);
+
+    let mut paths = paths_in_tar(&merged);
+    paths.sort();
+    assert_eq!(paths, ["kept", "link", "promoted"]);
+    assert_eq!(
+        hardlink_target_in_tar(&merged, "link").as_deref(),
+        Some("kept")
+    );
+    assert_eq!(
+        file_contents_in_tar(&merged, "promoted"),
+        Some(b"removed".to_vec())
+    );
+}
+
+#[test]
+fn repeated_hardlink_stays_ahead_of_the_links_that_target_it() {
+    let layer = LayerBuilder::new()
+        .add_file("file", b"data", 0o644)
+        .add_hardlink("first", "file")
+        .add_hardlink("second", "first")
+        .add_hardlink("first", "file")
+        .finish();
+    let merged = merge(vec![blob(layer, 0)]);
+
+    assert_eq!(
+        hardlink_target_in_tar(&merged, "second").as_deref(),
+        Some("first")
+    );
+}
+
+#[test]
+fn last_target_of_a_repeated_hardlink_wins() {
+    // `link` moves to `alias`, which the layer declares after the first `link`.
+    let layer = LayerBuilder::new()
+        .add_file("a", b"a", 0o644)
+        .add_file("b", b"b", 0o644)
+        .add_hardlink("link", "a")
+        .add_hardlink("alias", "b")
+        .add_hardlink("link", "alias")
+        .finish();
+    let merged = merge(vec![blob(layer, 0)]);
+
+    assert_eq!(
+        hardlink_target_in_tar(&merged, "link").as_deref(),
+        Some("alias")
+    );
+}
+
+#[test]
+fn last_target_of_a_repeated_hardlink_wins_between_live_and_removed_targets() {
+    let layer0 = LayerBuilder::new()
+        .add_file("kept", b"kept", 0o644)
+        .add_file("removed", b"removed", 0o644)
+        .finish();
+    let layer1 = LayerBuilder::new()
+        .add_hardlink("to_kept", "removed")
+        .add_hardlink("to_kept", "kept")
+        .add_hardlink("to_removed", "kept")
+        .add_hardlink("to_removed", "removed")
+        .finish();
+    let layer2 = LayerBuilder::new().add_whiteout("", "removed").finish();
+    let merged = merge(vec![blob(layer0, 0), blob(layer1, 1), blob(layer2, 2)]);
+
+    assert_eq!(
+        hardlink_target_in_tar(&merged, "to_kept").as_deref(),
+        Some("kept")
+    );
+    assert_eq!(hardlink_target_in_tar(&merged, "to_removed"), None);
+    assert_eq!(
+        file_contents_in_tar(&merged, "to_removed"),
+        Some(b"removed".to_vec())
+    );
+    assert_eq!(paths_in_tar(&merged).len(), 3);
+}

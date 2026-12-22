@@ -15,7 +15,7 @@
 //! public library API.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsString,
     fs::File,
     io::{self, Read},
@@ -422,6 +422,29 @@ pub struct PromotionEntry {
     pub file_data: Option<Arc<(CanonicalTarHeader, SuppressedFile)>>,
 }
 
+/// What the merge does with a hard link at the end.
+#[derive(Debug)]
+enum PendingLink {
+    Deferred(Box<HardLinkEntry>),
+    Promotion(PromotionEntry),
+}
+
+impl PendingLink {
+    fn layer_index(&self) -> usize {
+        match self {
+            Self::Deferred(entry) => entry.layer_index,
+            Self::Promotion(entry) => entry.layer_index,
+        }
+    }
+
+    fn target_path(&self) -> &Path {
+        match self {
+            Self::Deferred(entry) => &entry.target_path,
+            Self::Promotion(entry) => &entry.target_path,
+        }
+    }
+}
+
 /// Tracks deferred hardlinks and hardlink promotions across the layer merge.
 ///
 /// Because layers are processed newest-first, a hardlink's target may not
@@ -435,10 +458,16 @@ pub struct PromotionEntry {
 ///   whiteout. The link path is emitted as a standalone regular file using
 ///   the suppressed target's buffered content. See
 ///   [`HardLinkTracker::record_promotion`] and [`HardLinkTracker::note_suppressed_file`].
+///
+/// The tracker keeps one record for each link path, and the last declaration
+/// wins, as it does when a layer is extracted. Without this, a small layer
+/// that repeats a link would use memory for every repetition.
 #[derive(Debug)]
 pub struct HardLinkTracker {
-    deferred: Vec<HardLinkEntry>,
-    promotions: Vec<PromotionEntry>,
+    /// The record of each link path, with its place in the output order.
+    links: HashMap<PathBuf, (u64, PendingLink)>,
+    /// The place in the output order that the next new record gets.
+    next_order: u64,
     /// Content buffered from suppressed regular files during the current
     /// layer, keyed by normalised path. Consulted by
     /// [`record_promotion`](HardLinkTracker::record_promotion) to attach file
@@ -474,19 +503,53 @@ impl HardLinkTracker {
         layer_index: usize,
         canonical: CanonicalTarHeader,
     ) {
-        self.deferred.push(HardLinkEntry {
-            link_path,
-            target_path,
-            layer_index,
-            canonical,
-        });
+        self.insert(
+            link_path.clone(),
+            PendingLink::Deferred(Box::new(HardLinkEntry {
+                link_path,
+                target_path,
+                layer_index,
+                canonical,
+            })),
+        );
+    }
+
+    /// Keep `link` as the record of `link_path`.
+    ///
+    /// A link that repeats its target keeps its place in the output order, so
+    /// that it stays ahead of the links that target it. A link with another
+    /// target moves to the end, because that target can come after the old
+    /// place.
+    fn insert(&mut self, link_path: PathBuf, link: PendingLink) {
+        match self.links.entry(link_path) {
+            Entry::Occupied(mut entry) => {
+                let (order, old) = entry.get_mut();
+                if old.target_path() != link.target_path() {
+                    *order = self.next_order;
+                    self.next_order += 1;
+                }
+                *old = link;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((self.next_order, link));
+                self.next_order += 1;
+            }
+        }
+    }
+
+    /// The promotions that are pending, in no particular order.
+    fn pending_promotions(&mut self) -> impl Iterator<Item = &mut PromotionEntry> {
+        self.links.values_mut().filter_map(|(_, link)| match link {
+            PendingLink::Promotion(promo) => Some(promo),
+            PendingLink::Deferred(_) => None,
+        })
     }
 
     /// A tracker whose suppressed files hold at most `memory_limit` bytes of memory.
     pub(crate) fn with_memory_limit(memory_limit: u64) -> Self {
         Self {
-            deferred: Vec::new(),
-            promotions: Vec::new(),
+            links: HashMap::new(),
+            next_order: 0,
             suppressed_content: HashMap::new(),
             memory_in_use: Arc::new(AtomicU64::new(0)),
             memory_limit,
@@ -590,7 +653,7 @@ impl HardLinkTracker {
         data: SuppressedFile,
     ) {
         let file_data = Arc::new((canonical, data));
-        for promo in &mut self.promotions {
+        for promo in self.pending_promotions() {
             if promo.target_path == path && promo.file_data.is_none() {
                 promo.file_data = Some(Arc::clone(&file_data));
             }
@@ -613,12 +676,15 @@ impl HardLinkTracker {
         layer_index: usize,
     ) {
         let file_data = self.suppressed_content.get(&target_path).cloned();
-        self.promotions.push(PromotionEntry {
-            link_path,
-            target_path,
-            layer_index,
-            file_data,
-        });
+        self.insert(
+            link_path.clone(),
+            PendingLink::Promotion(PromotionEntry {
+                link_path,
+                target_path,
+                layer_index,
+                file_data,
+            }),
+        );
     }
 
     /// Discard the per-layer suppressed-file buffer.
@@ -642,7 +708,10 @@ impl HardLinkTracker {
         };
         // By offset in the layer's file, so that promotions that share contents still do.
         let mut moved: HashMap<u64, Arc<(CanonicalTarHeader, SuppressedFile)>> = HashMap::new();
-        for promo in &mut self.promotions {
+        for (_, link) in self.links.values_mut() {
+            let PendingLink::Promotion(promo) = link else {
+                continue;
+            };
             let Some(data) = &promo.file_data else {
                 continue;
             };
@@ -688,20 +757,37 @@ impl HardLinkTracker {
 
     /// The promotions recorded so far.
     #[cfg(test)]
-    pub(crate) fn promotions(&self) -> &[PromotionEntry] {
-        &self.promotions
+    pub(crate) fn promotions(&self) -> Vec<&PromotionEntry> {
+        let mut promotions: Vec<_> = self
+            .links
+            .values()
+            .filter_map(|(order, link)| match link {
+                PendingLink::Promotion(promo) => Some((*order, promo)),
+                PendingLink::Deferred(_) => None,
+            })
+            .collect();
+        promotions.sort_by_key(|(order, _)| *order);
+        promotions.into_iter().map(|(_, promo)| promo).collect()
     }
 
     /// Consume the tracker and return `(deferred, promotions)`, both sorted
-    /// by ascending `layer_index`.
+    /// by ascending `layer_index`, and then by the order of the records.
     ///
     /// Callers should emit promotions before normal deferred hardlinks: a
     /// deferred hardlink may target a path that was itself promoted from a
     /// suppressed regular file, and that path must be in the emitted-path set
     /// before the hardlink referencing it is processed.
-    pub fn drain_sorted(mut self) -> (Vec<HardLinkEntry>, Vec<PromotionEntry>) {
-        self.deferred.sort_by_key(|e| e.layer_index);
-        self.promotions.sort_by_key(|e| e.layer_index);
-        (self.deferred, self.promotions)
+    pub fn drain_sorted(self) -> (Vec<HardLinkEntry>, Vec<PromotionEntry>) {
+        let mut links: Vec<_> = self.links.into_values().collect();
+        links.sort_by_key(|(order, link)| (link.layer_index(), *order));
+        let mut deferred = Vec::new();
+        let mut promotions = Vec::new();
+        for (_, link) in links {
+            match link {
+                PendingLink::Deferred(entry) => deferred.push(*entry),
+                PendingLink::Promotion(entry) => promotions.push(entry),
+            }
+        }
+        (deferred, promotions)
     }
 }

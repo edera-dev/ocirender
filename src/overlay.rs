@@ -612,17 +612,18 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     let mut scan = LayerScan::default();
-    // Each marker or whiteout with the path of its own entry and its position.
-    let mut opaque_marks: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
-    let mut whiteouts: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+    // The position of the last entry of each marker and whiteout, by the path of the entry. A
+    // later entry is removed by fewer entries than an earlier one, so the last one stands for
+    // all of them, and a layer that repeats one doesn't use memory for every repetition.
+    let mut opaque_marks: HashMap<PathBuf, usize> = HashMap::new();
+    let mut whiteouts: HashMap<PathBuf, usize> = HashMap::new();
     // Directories that the layer holds after a non-directory at the same path.
-    let mut recreated: Vec<(PathBuf, usize)> = Vec::new();
+    let mut recreated: HashMap<PathBuf, usize> = HashMap::new();
     for (position, entry_result) in entries.enumerate() {
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         // Same path as the second pass uses, including PAX sparse names.
         let (canonical, path, _) = open_entry(blob, &mut entry, &budget)?;
         let file_name = name_of(&path);
-        let parent = path.parent().unwrap_or(Path::new(""));
         if is_reserved_whiteout_name(file_name) {
             continue;
         }
@@ -632,13 +633,9 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
             add_ancestors(&mut scan.dirs, &path);
         }
         if file_name == b".wh..wh..opq" {
-            opaque_marks.push((path.clone(), parent.to_path_buf(), position));
-        } else if let Some(real_name) = file_name.strip_prefix(b".wh.") {
-            whiteouts.push((
-                path.clone(),
-                parent.join(OsStr::from_bytes(real_name)),
-                position,
-            ));
+            opaque_marks.insert(path, position);
+        } else if file_name.starts_with(b".wh.") {
+            whiteouts.insert(path, position);
         } else {
             scan.last.insert(
                 path.clone(),
@@ -646,7 +643,7 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
             );
             if canonical.entry_type() == EntryType::Directory {
                 if scan.non_dir_at.contains_key(&path) {
-                    recreated.push((path.clone(), position));
+                    recreated.insert(path.clone(), position);
                 }
                 scan.dirs.insert(path.clone());
             } else {
@@ -660,9 +657,10 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
     // layers' content of that directory, which only an opaque marker does.
     // A marker or whiteout that a later entry of the layer removes, by
     // replacing a directory above it with a non-directory, has no effect.
-    for (marker, dir, position) in opaque_marks {
+    for (marker, position) in opaque_marks {
         if !removed_by_later_entry(&scan.non_dir_at, &marker, position) {
-            scan.opaque.insert(dir);
+            let dir = marker.parent().unwrap_or(Path::new(""));
+            scan.opaque.insert(dir.to_path_buf());
         }
     }
     for (dir, position) in recreated {
@@ -670,7 +668,10 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
             scan.opaque.insert(dir);
         }
     }
-    for (marker, target, position) in whiteouts {
+    for (marker, position) in whiteouts {
+        let real_name = name_of(&marker).strip_prefix(b".wh.").unwrap_or_default();
+        let parent = marker.parent().unwrap_or(Path::new(""));
+        let target = parent.join(OsStr::from_bytes(real_name));
         if scan.dirs.contains(&target)
             && !removed_by_later_entry(&scan.non_dir_at, &marker, position)
         {

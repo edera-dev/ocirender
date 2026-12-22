@@ -1428,3 +1428,21 @@ fn overlay_attributes_of_the_layer_do_not_reach_the_output() {
     }
     assert_eq!(seen, 3);
 }
+
+#[test]
+fn last_of_a_repeated_marker_or_whiteout_counts() {
+    // The file `d` removes what comes before it under `d`, so only the second marker and the
+    // second whiteout count.
+    let layer = LayerBuilder::new()
+        .add_opaque_whiteout("d/marked")
+        .add_whiteout("d", "gone")
+        .add_file("d", b"file", 0o644)
+        .add_opaque_whiteout("d/marked")
+        .add_whiteout("d", "gone")
+        .add_file("d/gone/new", b"new", 0o644)
+        .finish();
+    let mut dirs = opaque_dirs(&layer_tar(&blob(layer, 1)));
+    dirs.sort();
+
+    assert_eq!(dirs, ["d/gone", "d/marked"]);
+}
