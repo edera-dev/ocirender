@@ -10,3 +10,4 @@ mod per_layer;
 mod regression;
 mod squashfs;
 mod streaming;
+mod suppressed_memory;

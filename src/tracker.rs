@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::canonical::CanonicalTarHeader;
@@ -213,7 +214,7 @@ pub struct PromotionEntry {
     /// Header and file bytes from the suppressed regular file. `None` until
     /// the suppressed file's content is encountered and attached via
     /// [`HardLinkTracker::note_suppressed_file`].
-    pub file_data: Option<(CanonicalTarHeader, Vec<u8>)>,
+    pub file_data: Option<Arc<(CanonicalTarHeader, Vec<u8>)>>,
 }
 
 /// Tracks deferred hardlinks and hardlink promotions across the layer merge.
@@ -239,7 +240,7 @@ pub struct HardLinkTracker {
     /// data to a promotion immediately when the regular file and its hardlink
     /// appear in the same layer tar. Cleared by
     /// [`end_layer`](HardLinkTracker::end_layer).
-    suppressed_content: HashMap<PathBuf, (CanonicalTarHeader, Vec<u8>)>,
+    suppressed_content: HashMap<PathBuf, Arc<(CanonicalTarHeader, Vec<u8>)>>,
 }
 
 impl HardLinkTracker {
@@ -275,18 +276,21 @@ impl HardLinkTracker {
     /// 2. The content is stored in `suppressed_content` so that a hardlink
     ///    appearing later in the *same* layer tar can find it via
     ///    [`record_promotion`](HardLinkTracker::record_promotion).
+    ///
+    /// Every promotion of the path shares the one copy of the header and content.
     pub fn note_suppressed_file(
         &mut self,
         path: PathBuf,
         canonical: CanonicalTarHeader,
         data: Vec<u8>,
     ) {
+        let file_data = Arc::new((canonical, data));
         for promo in &mut self.promotions {
             if promo.target_path == path && promo.file_data.is_none() {
-                promo.file_data = Some((canonical.clone(), data.clone()));
+                promo.file_data = Some(Arc::clone(&file_data));
             }
         }
-        self.suppressed_content.insert(path, (canonical, data));
+        self.suppressed_content.insert(path, file_data);
     }
 
     /// Record that `link_path` must be promoted to a regular file because its
@@ -303,10 +307,7 @@ impl HardLinkTracker {
         target_path: PathBuf,
         layer_index: usize,
     ) {
-        let file_data = self
-            .suppressed_content
-            .get(&target_path)
-            .map(|(c, d)| (c.clone(), d.clone()));
+        let file_data = self.suppressed_content.get(&target_path).cloned();
         self.promotions.push(PromotionEntry {
             link_path,
             target_path,

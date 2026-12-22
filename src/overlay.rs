@@ -948,7 +948,7 @@ fn emit_deferred<W: Write>(
         };
 
         let primary_link_path = group[primary_idx].link_path.clone();
-        let (file_canonical, data) = group[primary_idx].file_data.as_ref().unwrap();
+        let (file_canonical, data) = group[primary_idx].file_data.as_deref().unwrap();
         let regular_canonical = file_canonical.clone_as_regular();
         regular_canonical.write_to_tar(&primary_link_path, data.as_slice(), output)?;
         emitted.insert(&primary_link_path);
@@ -962,7 +962,7 @@ fn emit_deferred<W: Write>(
             // own header if it has one, otherwise fall back to the primary's.
             let base_canonical = promo
                 .file_data
-                .as_ref()
+                .as_deref()
                 .map(|(c, _)| c)
                 .unwrap_or(file_canonical);
             base_canonical.write_hardlink_to_tar(&promo.link_path, &primary_link_path, output)?;
