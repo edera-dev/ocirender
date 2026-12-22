@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/edera-dev/ocirender/compare/v0.3.0...v0.4.0) - 2026-12-22
+
+### Added
+
+- *(layer)* [**breaking**] limit the decompressed size of a layer
+- *(cli)* add the convert-layer-squashfs subcommand
+- *(layer)* write one layer as an overlayfs-ready image
+
+### Fixed
+
+- *(layer)* keep one record for each repeated link or whiteout
+- *(layer)* move suppressed files past 64 MiB to disk
+- *(layer)* share a suppressed file between its hard links
+- *(layer)* write the bytes after the name of a GNU or V7 header clear
+- *(layer)* keep a size record from splitting a long path
+- *(layer)* write the size and path of an entry from the entry
+- *(layer)* reject data after an entry that is not a file
+- *(layer)* reject entries that hold no file
+- *(cargo)* make repository != homepage in Cargo.toml
+
+### Other
+
+- *(deps)* bump step-security/harden-runner from 2.22.4 to 2.24.1
+- *(deps)* bump release-plz/action from 0.5.148 to 0.5.149
+- *(deps)* bump tar from 0.4.46 to 0.4.47
+- *(deps)* bump tokio from 1.54.1 to 1.54.2
+- *(deps)* bump serde from 1.0.229 to 1.0.230
+- *(deps)* bump sha2 from 0.11.2 to 0.11.3
+- use GitHub OIDC for the app token ([#104](https://github.com/edera-dev/ocirender/pull/104))
+- *(deps)* bump serde_json from 1.0.154 to 1.0.157
+- *(cargo)* update locked dependencies
+- *(deps)* bump github actions pins
+- *(cargo)* bump rust dependencies
+- Scope cultivator token to contents and pull-requests ([#77](https://github.com/edera-dev/ocirender/pull/77))
+
 ## [0.3.0](https://github.com/edera-dev/ocirender/compare/v0.2.3...v0.3.0) - 2026-10-05
 
 ### Added
