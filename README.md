@@ -3,6 +3,7 @@
 A Rust library and CLI tool for converting OCI container images directly into
 squashfs filesystem images, plain tar archives, or extracted directories —
 without extracting layer contents to intermediate disk storage.
+The one exception is described in [Temporary files](#temporary-files).
 
 The library (`ocirender`) is the primary product. The CLI (`ocirender-cli`) is
 built as a convenience wrapper for development, testing, and validation — it
@@ -15,7 +16,7 @@ reference for callers building their own tooling on top of it.
 
 OCI images are a stack of compressed tar archives (layers). This tool processes
 those layer tarballs directly, merges them using an explicit in-memory overlay
-algorithm, and streams the result to the chosen output sink. Nothing is
+algorithm, and streams the result to the chosen output sink. No file tree is
 extracted to a temporary directory.
 
 The pipeline for a single image conversion is:
@@ -39,12 +40,26 @@ links whose targets were suppressed by a whiteout are promoted to standalone
 regular files. At no point is the full merged tar materialised in memory or
 on disk — entries stream from the layer blobs directly into the output sink.
 
+### Temporary files
+
+When a newer layer replaces or removes a file, the merge keeps the old contents
+until it knows whether a hard link needs them. These contents use about 64 MiB
+of memory. The rest goes to anonymous temporary files next to the layer blobs,
+or in the system temporary directory if the blob directory doesn't take a file.
+
+The space that these files need depends on how much data newer layers replace or
+remove. It can be as large as the decompressed layers. For a short time at the
+end of a layer, the contents that a hard link needs exist twice, so leave room
+for up to twice that size. Runs of zeros take almost no space. If the merge can't use a temporary file, it fails with
+`Error::TempFile`.
+
 ### Goals
 
 - **No disk extraction.** Layer contents flow from the compressed blob directly
   to the output sink. No temporary directory of extracted files is required.
 - **Minimal intermediate disk space.** Only the compressed layer blobs need to
-  be present. The output is written directly to its final destination.
+  be present, plus room for [temporary files](#temporary-files). The output is
+  written directly to its final destination.
 - **Output starts immediately.** Streaming begins as soon as the first entry is
   emitted from the first (newest) layer. There is no waiting for all layers to
   be processed before output can start.

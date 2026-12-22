@@ -3,7 +3,7 @@
 
 mod canonical_and_layers;
 mod errors;
-mod helpers;
+pub(crate) mod helpers;
 mod image;
 mod integration;
 mod per_layer;

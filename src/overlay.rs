@@ -48,7 +48,7 @@ use crate::{
     image::LayerBlob,
     layers::{ByteBudget, open_layer},
     sparse::PaxSparse,
-    tracker::{EmittedPathTracker, HardLinkTracker, WhiteoutTracker},
+    tracker::{EmittedPathTracker, HardLinkTracker, SuppressError, WhiteoutTracker},
 };
 
 /// Why a merge stopped.
@@ -81,6 +81,27 @@ impl MergeError {
 
 fn layer_error(blob: &LayerBlob, message: impl Into<String>, e: io::Error) -> MergeError {
     MergeError::Input(Error::layer(blob, message, e))
+}
+
+fn temp_file_error(e: io::Error) -> MergeError {
+    MergeError::Input(Error::TempFile(e))
+}
+
+/// A reader that records whether it has failed, which tells a failure to read a
+/// suppressed file back from a failure of the sink.
+struct TrackedReader<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R: Read> Read for TrackedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        self.failed |= result
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted);
+        result
+    }
 }
 
 /// A writer that records whether it has failed.
@@ -284,9 +305,15 @@ fn process_layer<W: Write>(
                 canonical.entry_type(),
                 EntryType::Regular | EntryType::Continuous
             ) {
-                let mut buffered = Vec::new();
-                data.read_to_end(&mut buffered)
-                    .map_err(|e| layer_error(blob, format!("reading {}", path.display()), e))?;
+                let buffered =
+                    hardlinks
+                        .read_suppressed(&mut data, &blob.path)
+                        .map_err(|e| match e {
+                            SuppressError::Layer(e) => {
+                                layer_error(blob, format!("reading {}", path.display()), e)
+                            }
+                            SuppressError::TempFile(e) => temp_file_error(e),
+                        })?;
                 hardlinks.note_suppressed_file(path, canonical, buffered);
             }
             // Directories, symlinks, and hardlinks pointing at suppressed
@@ -358,7 +385,7 @@ fn process_layer<W: Write>(
     // the layer just processed (tar requires regular files to precede their
     // hardlinks within an archive, and older layers cannot reference paths
     // that only exist in newer ones).
-    hardlinks.end_layer();
+    hardlinks.end_layer(&blob.path).map_err(temp_file_error)?;
 
     Ok(())
 }
@@ -909,7 +936,7 @@ fn emit_deferred<W: Write>(
     hardlinks: HardLinkTracker,
     emitted: &mut EmittedPathTracker,
     output: &mut Builder<TrackedWriter<W>>,
-) -> io::Result<()> {
+) -> Result<(), MergeError> {
     let (deferred, promotions) = hardlinks.drain_sorted();
 
     // ── Promotions ───────────────────────────────────────────────────────────
@@ -950,7 +977,17 @@ fn emit_deferred<W: Write>(
         let primary_link_path = group[primary_idx].link_path.clone();
         let (file_canonical, data) = group[primary_idx].file_data.as_deref().unwrap();
         let regular_canonical = file_canonical.clone_as_regular();
-        regular_canonical.write_to_tar(&primary_link_path, data.as_slice(), output)?;
+        let mut reader = TrackedReader {
+            inner: data.reader(),
+            failed: false,
+        };
+        if let Err(e) = regular_canonical.write_to_tar(&primary_link_path, &mut reader, output) {
+            return Err(if reader.failed {
+                temp_file_error(e)
+            } else {
+                MergeError::Output(e)
+            });
+        }
         emitted.insert(&primary_link_path);
 
         for (i, promo) in group.iter().enumerate() {
@@ -965,7 +1002,9 @@ fn emit_deferred<W: Write>(
                 .as_deref()
                 .map(|(c, _)| c)
                 .unwrap_or(file_canonical);
-            base_canonical.write_hardlink_to_tar(&promo.link_path, &primary_link_path, output)?;
+            base_canonical
+                .write_hardlink_to_tar(&promo.link_path, &primary_link_path, output)
+                .map_err(MergeError::Output)?;
             emitted.insert(&promo.link_path);
         }
     }
@@ -983,7 +1022,8 @@ fn emit_deferred<W: Write>(
         // extraction root, and the `tar` crate (behind the dir output) refuses
         // an absolute one.
         hl.canonical
-            .write_hardlink_to_tar(&hl.link_path, &hl.target_path, output)?;
+            .write_hardlink_to_tar(&hl.link_path, &hl.target_path, output)
+            .map_err(MergeError::Output)?;
         emitted.insert(&hl.link_path);
     }
 
@@ -1019,7 +1059,7 @@ pub fn merge_layers_into<W: Write>(mut layers: Vec<LayerBlob>, sink: W) -> Resul
         )?;
     }
 
-    finish_output(hardlinks, &mut emitted, output).map_err(MergeError::Output)
+    finish_output(hardlinks, &mut emitted, output)
 }
 
 /// Merge OCI layers into a single tar stream written to `sink`, accepting
@@ -1113,7 +1153,7 @@ pub fn merge_layers_into_streaming<W: Write>(
         }
     }
 
-    finish_output(hardlinks, &mut emitted, output).map_err(MergeError::Output)
+    finish_output(hardlinks, &mut emitted, output)
 }
 
 /// Emit the deferred hardlinks and promotions, then finish the archive and
@@ -1123,10 +1163,13 @@ fn finish_output<W: Write>(
     hardlinks: HardLinkTracker,
     emitted: &mut EmittedPathTracker,
     mut output: Builder<TrackedWriter<W>>,
-) -> io::Result<()> {
+) -> Result<(), MergeError> {
     emit_deferred(hardlinks, emitted, &mut output)?;
-    output.finish()?;
-    output.into_inner()?.flush()
+    output.finish().map_err(MergeError::Output)?;
+    output
+        .into_inner()
+        .and_then(|mut sink| sink.flush())
+        .map_err(MergeError::Output)
 }
 
 /// Normalise a tar entry path by stripping any leading `./` or `/` prefix.
@@ -1144,4 +1187,103 @@ pub fn normalize_path(p: &Path) -> PathBuf {
         bytes = rest;
     }
     PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod temp_file_tests {
+    use super::*;
+    use crate::canonical::CanonicalTarHeader;
+    use crate::tests::helpers::{LayerBuilder, blob};
+
+    /// A tracker that holds one promotion of a suppressed file of 100 bytes, which is on disk.
+    fn promotion_on_disk() -> HardLinkTracker {
+        let mut hardlinks = HardLinkTracker::with_memory_limit(0);
+        let file = hardlinks
+            .read_suppressed(&mut [1u8; 100].as_slice(), Path::new("layer"))
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(100);
+        let canonical = CanonicalTarHeader {
+            header,
+            pax_extensions: Vec::new(),
+        };
+        hardlinks.note_suppressed_file(PathBuf::from("target"), canonical, file);
+        hardlinks.record_promotion(PathBuf::from("link"), PathBuf::from("target"), 0);
+        hardlinks
+    }
+
+    #[test]
+    fn a_suppressed_file_that_cannot_be_read_back_is_not_an_output_failure() {
+        let hardlinks = promotion_on_disk();
+        let (_, data) = &**hardlinks.promotions()[0].file_data.as_ref().unwrap();
+        data.disk_file().unwrap().set_len(0).unwrap();
+        let mut output = Builder::new(TrackedWriter::new(Vec::new()));
+        let result = emit_deferred(hardlinks, &mut EmittedPathTracker::default(), &mut output);
+        assert!(
+            matches!(result, Err(MergeError::Input(Error::TempFile(_)))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_sink_that_fails_during_a_promotion_is_an_output_failure() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = Builder::new(TrackedWriter::new(Full));
+        let result = emit_deferred(
+            promotion_on_disk(),
+            &mut EmittedPathTracker::default(),
+            &mut output,
+        );
+        assert!(matches!(result, Err(MergeError::Output(_))), "{result:?}");
+    }
+
+    /// Run the layer that holds the suppressed file `f` through `hardlinks`.
+    fn process_suppressed_file(hardlinks: &mut HardLinkTracker) -> Result<(), MergeError> {
+        let blob = blob(
+            LayerBuilder::new().add_file("f", &[1; 100], 0o644).finish(),
+            0,
+        );
+        let mut whiteout = WhiteoutTracker::default();
+        whiteout.insert_simple(Path::new("f"), 1);
+        process_layer(
+            &blob,
+            &mut whiteout,
+            &mut EmittedPathTracker::default(),
+            hardlinks,
+            &mut Builder::new(TrackedWriter::new(Vec::new())),
+        )
+    }
+
+    #[test]
+    fn a_suppressed_file_that_cannot_be_written_is_a_temporary_file_failure() {
+        let mut hardlinks = HardLinkTracker::with_memory_limit(0);
+        hardlinks.break_temp_file(false);
+        let result = process_suppressed_file(&mut hardlinks);
+        assert!(
+            matches!(result, Err(MergeError::Input(Error::TempFile(_)))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn contents_that_cannot_be_kept_past_their_layer_are_a_temporary_file_failure() {
+        let mut hardlinks = HardLinkTracker::with_memory_limit(0);
+        hardlinks.record_promotion(PathBuf::from("link"), PathBuf::from("f"), 1);
+        hardlinks.break_temp_file(true);
+        let result = process_suppressed_file(&mut hardlinks);
+        assert!(
+            matches!(result, Err(MergeError::Input(Error::TempFile(_)))),
+            "{result:?}"
+        );
+    }
 }

@@ -68,6 +68,12 @@ pub enum Error {
         target: PathBuf,
     },
 
+    /// A temporary file that holds file contents during a merge could not be
+    /// created, written or read, for example because the disk is full. The
+    /// layers aren't at fault.
+    #[error("could not use a temporary file for the merge")]
+    TempFile(#[source] std::io::Error),
+
     /// The caller reported that it could not deliver a layer, through
     /// [`StreamingPacker::notify_error`](crate::StreamingPacker::notify_error)
     /// or an `Err` in a layer stream. The source is the caller's own error.
