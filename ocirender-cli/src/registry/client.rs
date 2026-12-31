@@ -703,7 +703,12 @@ impl RegistryClient {
             pack_pb_relay.finish_with_message("done");
         });
 
-        let packer = Arc::new(StreamingPacker::new(layer_metas, spec, Some(progress_tx)));
+        let packer = Arc::new(StreamingPacker::new(
+            layer_metas,
+            spec,
+            Some(ocirender::DEFAULT_MAX_IMAGE_BYTES),
+            Some(progress_tx),
+        ));
         // Temp files must outlive `packer.finish()` — the merge thread reads
         // them via the PathBufs supplied to `notify_layer_ready`.
         let tmp = Arc::new(tempfile::tempdir().context("creating temp dir for layer blobs")?);

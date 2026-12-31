@@ -68,7 +68,7 @@ fn corrupt_layer_is_a_layer_error_for_every_sink() {
     let (rx, total) = channel(vec![truncated_gzip_layer(0)]);
     let tar = work.path().join("out.tar");
     let message = assert_layer_error(
-        crate::tar::write_tar_with_progress(rx, total, &tar, None),
+        crate::tar::write_tar_with_progress(rx, total, &tar, None, None),
         0,
         "tar",
     );
@@ -79,7 +79,7 @@ fn corrupt_layer_is_a_layer_error_for_every_sink() {
     let (rx, total) = channel(vec![truncated_gzip_layer(0)]);
     let dir = work.path().join("out-dir");
     let _ = assert_layer_error(
-        crate::dir::write_dir_with_progress(rx, total, &dir, None),
+        crate::dir::write_dir_with_progress(rx, total, &dir, None, None),
         0,
         "dir",
     );
@@ -91,7 +91,14 @@ fn corrupt_layer_is_a_layer_error_for_every_sink() {
     let (rx, total) = channel(vec![truncated_gzip_layer(0)]);
     let sqfs = work.path().join("out.sqfs");
     let _ = assert_layer_error(
-        crate::squashfs::write_squashfs_with_progress(rx, total, &sqfs, Some(&mksquashfs), None),
+        crate::squashfs::write_squashfs_with_progress(
+            rx,
+            total,
+            &sqfs,
+            Some(&mksquashfs),
+            None,
+            None,
+        ),
         0,
         "squashfs",
     );
@@ -132,12 +139,12 @@ fn a_layer_that_expands_past_its_limit_is_a_layer_error_for_every_sink() {
 
     let (rx, total) = channel(vec![zero_gzip_layer(1024 * 1024, limit)]);
     message_of(
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None),
         "tar",
     );
     let (rx, total) = channel(vec![zero_gzip_layer(1024 * 1024, limit)]);
     message_of(
-        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None, None),
         "dir",
     );
     let scripts = TempDir::new().unwrap();
@@ -149,6 +156,7 @@ fn a_layer_that_expands_past_its_limit_is_a_layer_error_for_every_sink() {
             total,
             &work.path().join("out.sqfs"),
             Some(&mksquashfs),
+            None,
             None,
         ),
         "squashfs",
@@ -227,7 +235,8 @@ fn a_layer_within_its_limit_converts() {
     let work = TempDir::new().unwrap();
     let layer = zero_gzip_layer(1024 * 1024, Some(8 * 1024 * 1024));
     let (rx, total) = channel(vec![layer]);
-    crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None).unwrap();
+    crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None)
+        .unwrap();
 }
 
 /// A layer of one sparse file whose few stored bytes stand for `real_size` bytes, in the given
@@ -251,12 +260,24 @@ fn a_sparse_file_that_expands_past_the_limit_is_a_layer_error_in_every_format() 
 
         let (rx, total) = channel(vec![layer()]);
         assert_past_the_limit(
-            crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+            crate::tar::write_tar_with_progress(
+                rx,
+                total,
+                &work.path().join("out.tar"),
+                None,
+                None,
+            ),
             &format!("tar, sparse {version}"),
         );
         let (rx, total) = channel(vec![layer()]);
         assert_past_the_limit(
-            crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+            crate::dir::write_dir_with_progress(
+                rx,
+                total,
+                &work.path().join("out-dir"),
+                None,
+                None,
+            ),
             &format!("dir, sparse {version}"),
         );
         assert_past_the_limit(
@@ -274,6 +295,7 @@ fn a_sparse_file_that_expands_past_the_limit_is_a_layer_error_in_every_format() 
                 total,
                 &work.path().join("out.sqfs"),
                 Some(&mksquashfs),
+                None,
                 None,
             ),
             &format!("squashfs, sparse {version}"),
@@ -305,12 +327,12 @@ fn an_old_gnu_sparse_file_that_expands_past_the_limit_is_a_layer_error_for_every
 
     let (rx, total) = channel(vec![layer()]);
     assert_past_the_limit(
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None),
         "tar",
     );
     let (rx, total) = channel(vec![layer()]);
     assert_past_the_limit(
-        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None),
+        crate::dir::write_dir_with_progress(rx, total, &work.path().join("out-dir"), None, None),
         "dir",
     );
     assert_past_the_limit(
@@ -328,6 +350,7 @@ fn an_old_gnu_sparse_file_that_expands_past_the_limit_is_a_layer_error_for_every
             total,
             &work.path().join("out.sqfs"),
             Some(&mksquashfs),
+            None,
             None,
         ),
         "squashfs",
@@ -349,7 +372,7 @@ fn an_old_gnu_sparse_file_cannot_hide_its_holes_behind_a_pax_size() {
     layer.max_decompressed_bytes = Some(64 * 1024);
     let (rx, total) = channel(vec![layer]);
     assert_past_the_limit(
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None),
         "tar",
     );
 }
@@ -359,7 +382,7 @@ fn a_sparse_file_within_the_limit_converts() {
     let work = TempDir::new().unwrap();
     for version in ["0.0", "0.1", "1.0"] {
         let (rx, total) = channel(vec![sparse_layer(version, 16 * 1024, Some(64 * 1024))]);
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None)
             .unwrap_or_else(|e| panic!("sparse {version}: {e:?}"));
     }
 }
@@ -375,7 +398,7 @@ fn a_limit_under_the_data_fails_and_none_sets_no_limit() {
         let mut layer = blob(tar.clone(), 0);
         layer.max_decompressed_bytes = limit;
         let (rx, total) = channel(vec![layer]);
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None)
     };
     convert(Some(len)).expect("a layer of the length of its tar stream converts");
     convert(None).expect("no limit converts");
@@ -390,11 +413,17 @@ fn stream_bytes_and_sparse_holes_draw_on_one_budget() {
     for version in ["0.0", "0.1", "1.0"] {
         let (rx, total) = channel(vec![sparse_layer(version, 63 * 1024, Some(64 * 1024))]);
         assert_past_the_limit(
-            crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None),
+            crate::tar::write_tar_with_progress(
+                rx,
+                total,
+                &work.path().join("out.tar"),
+                None,
+                None,
+            ),
             &format!("sparse {version}"),
         );
         let (rx, total) = channel(vec![sparse_layer(version, 63 * 1024, Some(1024 * 1024))]);
-        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None)
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None)
             .unwrap_or_else(|e| panic!("sparse {version} under a larger limit: {e:?}"));
     }
 }
@@ -411,15 +440,17 @@ fn a_header_entry_is_a_layer_error_for_the_merged_sinks_too() {
     ] {
         let work = TempDir::new().unwrap();
         let (rx, total) = channel(vec![layer_with_headers(std::slice::from_ref(&header))]);
-        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
-            .expect_err(what);
+        let err =
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None, None)
+                .expect_err(what);
         assert!(
             matches!(err, Error::Layer { index: 0, .. }),
             "tar, {what}: expected a layer error; got {err:?}"
         );
         let (rx, total) = channel(vec![layer_with_headers(std::slice::from_ref(&header))]);
-        let err = crate::dir::write_dir_with_progress(rx, total, &work.path().join("o"), None)
-            .expect_err(what);
+        let err =
+            crate::dir::write_dir_with_progress(rx, total, &work.path().join("o"), None, None)
+                .expect_err(what);
         assert!(
             matches!(err, Error::Layer { index: 0, .. }),
             "dir, {what}: expected a layer error; got {err:?}"
@@ -443,7 +474,14 @@ fn mksquashfs_exiting_early_is_its_own_failure_not_a_broken_pipe() {
     let work = TempDir::new().unwrap();
     let out = work.path().join("out.sqfs");
 
-    match crate::squashfs::write_squashfs_with_progress(rx, total, &out, Some(&mksquashfs), None) {
+    match crate::squashfs::write_squashfs_with_progress(
+        rx,
+        total,
+        &out,
+        Some(&mksquashfs),
+        None,
+        None,
+    ) {
         Err(Error::Mksquashfs { stderr, .. }) => assert!(
             stderr.contains("FATAL ERROR: boom"),
             "stderr must be kept; got {stderr:?}"
@@ -461,7 +499,8 @@ fn entry_that_cannot_be_encoded_is_a_layer_error() {
         .finish();
     let (rx, total) = channel(vec![blob(layer, 0)]);
     let work = TempDir::new().unwrap();
-    let result = crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None);
+    let result =
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("out.tar"), None, None);
 
     let err = result.expect_err("a `..` path cannot be emitted");
     assert!(
@@ -481,7 +520,7 @@ fn unwritable_output_is_an_output_error() {
     let (rx, total) = channel(vec![blob(layer, 0)]);
     let out = Path::new("/nonexistent-ocirender-dir/out.tar");
 
-    match crate::tar::write_tar_with_progress(rx, total, out, None) {
+    match crate::tar::write_tar_with_progress(rx, total, out, None, None) {
         Err(Error::Output { path, .. }) => assert_eq!(path, out),
         other => panic!("expected an output error; got {other:?}"),
     }

@@ -46,6 +46,7 @@ pub fn write_squashfs_with_progress(
     total_layers: usize,
     output: &Path,
     squashfs_binpath: Option<&Path>,
+    max_image_bytes: Option<u64>,
     progress_tx: Option<std::sync::mpsc::SyncSender<PackerProgress>>,
 ) -> Result<()> {
     if output.exists() {
@@ -61,8 +62,13 @@ pub fn write_squashfs_with_progress(
     // stdin is moved into merge_layers_into_streaming and dropped when it
     // returns, closing the write end of the pipe. mksquashfs sees EOF and
     // exits cleanly regardless of whether the merge succeeded or failed.
-    let merge_result =
-        merge_layers_into_streaming(receiver, total_layers, stdin, progress_tx.as_ref());
+    let merge_result = merge_layers_into_streaming(
+        receiver,
+        total_layers,
+        stdin,
+        max_image_bytes,
+        progress_tx.as_ref(),
+    );
 
     finish_mksquashfs(child, merge_result, output)
 }

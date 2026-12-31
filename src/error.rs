@@ -68,6 +68,13 @@ pub enum Error {
         target: PathBuf,
     },
 
+    /// The merged image is larger than the limit that the caller set.
+    #[error("the merged image passes the limit of {limit} bytes")]
+    ImageTooLarge {
+        /// The most bytes that the image may have.
+        limit: u64,
+    },
+
     /// A temporary file that holds file contents during a merge could not be
     /// created, written or read, for example because the disk is full. The
     /// layers aren't at fault.

@@ -253,7 +253,7 @@ fn emitted_by_every_writer(make: impl Fn() -> LayerBlob) -> Vec<(&'static str, V
     let work = TempDir::new().unwrap();
     let merged = work.path().join("merged.tar");
     let (rx, total) = helpers::channel(vec![make()]);
-    crate::tar::write_tar_with_progress(rx, total, &merged, None).unwrap();
+    crate::tar::write_tar_with_progress(rx, total, &merged, None, None).unwrap();
     vec![
         ("per-layer", layer_tar(&make())),
         ("merged", std::fs::read(&merged).unwrap()),
@@ -629,8 +629,9 @@ fn a_repeated_pax_record_that_names_or_sizes_an_entry_fails_the_layer() {
         );
         let work = TempDir::new().unwrap();
         let (rx, total) = helpers::channel(vec![make()]);
-        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
-            .expect_err(key);
+        let err =
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None, None)
+                .expect_err(key);
         assert!(
             matches!(err, Error::Layer { index: 0, .. }),
             "merged, {key}: expected a layer error; got {err:?}"
@@ -835,8 +836,9 @@ fn a_header_entry_with_data_cannot_hide_entries_in_it() {
         );
         let work = TempDir::new().unwrap();
         let (rx, total) = channel_of(vec![make()]);
-        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
-            .expect_err(what);
+        let err =
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None, None)
+                .expect_err(what);
         assert!(
             matches!(err, Error::Layer { index: 0, .. }),
             "merged, {what}: expected a layer error; got {err:?}"
@@ -907,8 +909,9 @@ fn a_sparse_file_named_like_a_directory_cannot_hide_entries_in_it() {
     );
     let work = TempDir::new().unwrap();
     let (rx, total) = helpers::channel(vec![make()]);
-    let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
-        .expect_err("merged");
+    let err =
+        crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None, None)
+            .expect_err("merged");
     assert!(
         matches!(err, Error::Layer { index: 0, .. }),
         "merged: expected a layer error; got {err:?}"
@@ -1038,8 +1041,9 @@ async fn a_mode_with_a_file_type_bit_cannot_hide_entries_in_a_regular_file() {
         );
         let work = TempDir::new().unwrap();
         let (rx, total) = channel_of(vec![make()]);
-        let err = crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None)
-            .expect_err(what);
+        let err =
+            crate::tar::write_tar_with_progress(rx, total, &work.path().join("o.tar"), None, None)
+                .expect_err(what);
         assert!(
             matches!(err, Error::Layer { index: 0, .. }),
             "merged, {what}: expected a layer error; got {err:?}"

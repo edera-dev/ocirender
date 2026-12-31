@@ -48,7 +48,10 @@ use crate::{
     image::LayerBlob,
     layers::{ByteBudget, open_layer},
     sparse::PaxSparse,
-    tracker::{EmittedPathTracker, HardLinkTracker, SuppressError, WhiteoutTracker},
+    tracker::{
+        EmittedPathTracker, HardLinkTracker, MAX_ENTRY_MEMORY_BYTES, SuppressError,
+        WhiteoutTracker, path_memory,
+    },
 };
 
 /// Why a merge stopped.
@@ -111,16 +114,37 @@ impl<R: Read> Read for TrackedReader<R> {
 /// encode at all, as the same kind of `io::Error`. Wrapping the sink tells
 /// them apart: only an error the sink itself returned is an output failure,
 /// and anything else is the layer's.
+///
+/// It also holds the output to a size limit. Going past it fails the write with
+/// [`Error::ImageTooLarge`], which [`output_error`] takes out again.
 pub struct TrackedWriter<W> {
     inner: W,
     failed: bool,
+    written: u64,
+    max_bytes: Option<u64>,
 }
 
 impl<W> TrackedWriter<W> {
     fn new(inner: W) -> Self {
+        Self::with_limit(inner, None)
+    }
+
+    fn with_limit(inner: W, max_bytes: Option<u64>) -> Self {
         Self {
             inner,
             failed: false,
+            written: 0,
+            max_bytes,
+        }
+    }
+
+    /// Fail if `bytes` more would take the output past its limit.
+    fn check_room(&self, bytes: u64) -> Result<(), Error> {
+        match self.max_bytes {
+            Some(limit) if self.written.saturating_add(bytes) > limit => {
+                Err(Error::ImageTooLarge { limit })
+            }
+            _ => Ok(()),
         }
     }
 
@@ -136,7 +160,13 @@ impl<W> TrackedWriter<W> {
 
 impl<W: Write> Write for TrackedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let result = self.inner.write(buf);
+        let result = self
+            .check_room(buf.len() as u64)
+            .map_err(io::Error::other)
+            .and_then(|()| self.inner.write(buf));
+        if let Ok(written) = &result {
+            self.written += *written as u64;
+        }
         self.note(result)
     }
 
@@ -144,6 +174,47 @@ impl<W: Write> Write for TrackedWriter<W> {
         let result = self.inner.flush();
         self.note(result)
     }
+}
+
+/// The error for a failed write to a [`TrackedWriter`]. The image is at fault for going past the
+/// size limit, not the sink.
+fn output_error(e: io::Error) -> MergeError {
+    match e.downcast::<Error>() {
+        Ok(e) => MergeError::Input(e),
+        Err(e) => MergeError::Output(e),
+    }
+}
+
+/// Fail once the entries of a merge or a layer use more than `limit` bytes of memory.
+fn check_entry_memory(blob: &LayerBlob, bytes: u64, limit: u64) -> Result<(), MergeError> {
+    if bytes <= limit {
+        return Ok(());
+    }
+    Err(layer_error(
+        blob,
+        "too many entries",
+        io::Error::other(format!(
+            "the paths and headers pass the limit of {limit} bytes of memory"
+        )),
+    ))
+}
+
+/// The longest path that an entry may have, which is `PATH_MAX` on Linux.
+///
+/// A longer path can't be unpacked. The trackers use memory, and recurse, for each component of
+/// a path.
+const MAX_PATH_BYTES: usize = 4096;
+
+fn check_path_length(blob: &LayerBlob, path: &Path) -> Result<(), MergeError> {
+    let len = path.as_os_str().len();
+    if len <= MAX_PATH_BYTES {
+        return Ok(());
+    }
+    Err(layer_error(
+        blob,
+        format!("an entry has a path of {len} bytes"),
+        io::Error::other(format!("a path has at most {MAX_PATH_BYTES} bytes")),
+    ))
 }
 
 /// Read an entry of `blob` into its canonical header, its normalised path and
@@ -167,6 +238,7 @@ fn open_entry<'e, R: Read>(
     // limited reader never sees. The crate takes the stored size from a PAX `size` record when
     // there is one, so a header field alone can hide the holes. The smaller of the two never
     // charges fewer holes than the entry has.
+    let mut stored_bytes = entry.size();
     if entry.header().entry_type() == tar::EntryType::GNUSparse {
         let header_size = entry.header().entry_size().unwrap_or(0);
         let stored = canonical
@@ -175,11 +247,14 @@ fn open_entry<'e, R: Read>(
             .find(|(k, _)| k == "size")
             .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
             .map_or(header_size, |pax_size| pax_size.min(header_size));
+        stored_bytes = stored;
         let holes = entry.size().saturating_sub(stored);
         budget
             .charge(holes)
             .map_err(|e| layer_error(blob, "expanding an old-GNU sparse file", e))?;
     }
+
+    budget.start_data(stored_bytes);
 
     let pax_sparse = PaxSparse::detect(&canonical.pax_extensions)
         .map_err(|e| layer_error(blob, "reading PAX sparse records", e))?;
@@ -208,6 +283,7 @@ fn open_entry<'e, R: Read>(
         }
     };
     let path = normalize_path(&raw_path);
+    check_path_length(blob, &path)?;
     reject_metadata_entry(blob, &canonical, &path)?;
     // The writers write the permission bits of the mode. `mksquashfs` reads two forms of the field
     // that the `tar` crate refuses, a base-256 number and digits followed by other bytes, and it
@@ -263,6 +339,7 @@ fn process_layer<W: Write>(
     emitted: &mut EmittedPathTracker,
     hardlinks: &mut HardLinkTracker,
     output: &mut Builder<TrackedWriter<W>>,
+    entry_memory_limit: u64,
 ) -> Result<(), MergeError> {
     let (mut archive, budget) =
         open_layer(&blob.path, &blob.media_type, blob.max_decompressed_bytes)
@@ -272,6 +349,11 @@ fn process_layer<W: Write>(
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     for entry_result in entries {
+        check_entry_memory(
+            blob,
+            whiteout.memory_bytes() + emitted.memory_bytes() + hardlinks.record_memory_bytes(),
+            entry_memory_limit,
+        )?;
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         let (canonical, path, mut data) = open_entry(blob, &mut entry, &budget)?;
 
@@ -338,6 +420,7 @@ fn process_layer<W: Write>(
                     )
                 })?;
             let target_path = normalize_path(&link_target);
+            check_path_length(blob, &target_path)?;
 
             // The link path will ultimately surface in the output as a
             // non-directory (either the hardlink itself or, via promotion, a
@@ -361,13 +444,10 @@ fn process_layer<W: Write>(
         }
 
         if let Err(e) = canonical.write_to_tar(&path, &mut data, output) {
-            return Err(if output.get_ref().failed {
-                MergeError::Output(e)
-            } else {
-                layer_error(blob, format!("cannot emit {}", path.display()), e)
-            });
+            return Err(entry_write_error(output, blob, &path, e));
         }
         emitted.insert(&path);
+        emitted.count_header(&canonical);
 
         // When a non-directory wins at path P, older-layer entries under
         // P/... must be implicitly suppressed: OCI layers do not require an
@@ -386,6 +466,8 @@ fn process_layer<W: Write>(
     // hardlinks within an archive, and older layers cannot reference paths
     // that only exist in newer ones).
     hardlinks.end_layer(&blob.path).map_err(temp_file_error)?;
+    // The contents that promotions wait for are on disk now, and the output gets them at the end.
+    output.get_ref().check_room(hardlinks.kept_bytes())?;
 
     Ok(())
 }
@@ -451,6 +533,8 @@ struct LayerScan {
     /// its last such entry. Such an entry removes what the layer holds under
     /// the path before it.
     non_dir_at: HashMap<PathBuf, usize>,
+    /// The memory that the paths of the layer use in both passes, at most.
+    memory_bytes: u64,
 }
 
 /// Whether `name` is a whiteout name that stands for no path: a whiteout
@@ -467,15 +551,21 @@ fn name_of(path: &Path) -> &[u8] {
     path.file_name().map(OsStrExt::as_bytes).unwrap_or_default()
 }
 
-/// Record the directories above `path` as held by the layer.
-fn add_ancestors(dirs: &mut HashSet<PathBuf>, path: &Path) {
+/// How many sets and maps of the two passes can hold one path.
+const LAYER_PATH_COPIES: u64 = 5;
+
+/// Record the directories above `path` as held by the layer, and return the memory that they use.
+fn add_ancestors(dirs: &mut HashSet<PathBuf>, path: &Path) -> u64 {
+    let mut memory = 0;
     let mut ancestor = path.parent();
     while let Some(dir) = ancestor {
         if dir.as_os_str().is_empty() || !dirs.insert(dir.to_path_buf()) {
             break;
         }
+        memory += path_memory(dir);
         ancestor = dir.parent();
     }
+    memory
 }
 
 /// Whether the layer replaces a directory above `path` with a non-directory
@@ -604,7 +694,7 @@ fn reject_data_of_non_file(
     ))
 }
 
-fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
+fn scan_layer(blob: &LayerBlob, entry_memory_limit: u64) -> Result<LayerScan, MergeError> {
     let (mut archive, budget) =
         open_layer(&blob.path, &blob.media_type, blob.max_decompressed_bytes)
             .map_err(|e| layer_error(blob, "cannot open layer", e))?;
@@ -620,6 +710,7 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
     // Directories that the layer holds after a non-directory at the same path.
     let mut recreated: HashMap<PathBuf, usize> = HashMap::new();
     for (position, entry_result) in entries.enumerate() {
+        check_entry_memory(blob, scan.memory_bytes, entry_memory_limit)?;
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         // Same path as the second pass uses, including PAX sparse names.
         let (canonical, path, _) = open_entry(blob, &mut entry, &budget)?;
@@ -630,17 +721,22 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
         if file_name == b".wh..wh..opq" || file_name.starts_with(b".wh.") {
             // The layer holds a path in this directory, so it holds the
             // directory, even when it also whites it out.
-            add_ancestors(&mut scan.dirs, &path);
+            scan.memory_bytes += add_ancestors(&mut scan.dirs, &path);
         }
+        let path_copies = LAYER_PATH_COPIES * path_memory(&path);
         if file_name == b".wh..wh..opq" {
-            opaque_marks.insert(path, position);
+            if opaque_marks.insert(path, position).is_none() {
+                scan.memory_bytes += path_copies;
+            }
         } else if file_name.starts_with(b".wh.") {
-            whiteouts.insert(path, position);
+            if whiteouts.insert(path, position).is_none() {
+                scan.memory_bytes += path_copies;
+            }
         } else {
-            scan.last.insert(
-                path.clone(),
-                (position, canonical.entry_type() == EntryType::Directory),
-            );
+            let position_and_kind = (position, canonical.entry_type() == EntryType::Directory);
+            if scan.last.insert(path.clone(), position_and_kind).is_none() {
+                scan.memory_bytes += path_copies;
+            }
             if canonical.entry_type() == EntryType::Directory {
                 if scan.non_dir_at.contains_key(&path) {
                     recreated.insert(path.clone(), position);
@@ -650,7 +746,7 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
                 scan.non_dir_at.insert(path.clone(), position);
                 scan.present.insert(path.clone());
             }
-            add_ancestors(&mut scan.dirs, &path);
+            scan.memory_bytes += add_ancestors(&mut scan.dirs, &path);
         }
     }
     // A whiteout next to a directory of the same layer must hide the lower
@@ -714,7 +810,17 @@ fn scan_layer(blob: &LayerBlob) -> Result<LayerScan, MergeError> {
 /// The layer is read twice, because a directory can come before the marker
 /// that makes it opaque.
 pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeError> {
-    let scan = scan_layer(blob)?;
+    write_layer_tar_with_limit(blob, sink, MAX_ENTRY_MEMORY_BYTES)
+}
+
+/// [`write_layer_tar`] with a limit for the memory of the entries.
+pub(crate) fn write_layer_tar_with_limit<W: Write>(
+    blob: &LayerBlob,
+    sink: W,
+    entry_memory_limit: u64,
+) -> Result<(), MergeError> {
+    let scan = scan_layer(blob, entry_memory_limit)?;
+    let mut memory_bytes = scan.memory_bytes;
 
     let mut output = Builder::new(TrackedWriter::new(sink));
     output.mode(tar::HeaderMode::Complete);
@@ -732,6 +838,7 @@ pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeE
         .entries()
         .map_err(|e| layer_error(blob, "reading tar entries", e))?;
     for (position, entry_result) in entries.enumerate() {
+        check_entry_memory(blob, memory_bytes, entry_memory_limit)?;
         let mut entry = entry_result.map_err(|e| layer_error(blob, "reading tar entry", e))?;
         let (mut canonical, path, mut data) = open_entry(blob, &mut entry, &budget)?;
 
@@ -792,8 +899,13 @@ pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeE
                     )
                 })?;
             let target_path = normalize_path(&link_target);
+            check_path_length(blob, &target_path)?;
             if !emitted.contains(&target_path) && scan.last.contains_key(&target_path) {
-                // The layer writes the target later: the link follows it.
+                // The layer writes the target later: the link follows it. It is written without
+                // the PAX records of its entry.
+                canonical.pax_extensions = Vec::new();
+                // A vector starts with room for four links.
+                memory_bytes += 4 * size_of::<(CanonicalTarHeader, PathBuf)>() as u64;
                 deferred
                     .entry(target_path)
                     .or_default()
@@ -831,6 +943,8 @@ pub fn write_layer_tar<W: Write>(blob: &LayerBlob, sink: W) -> Result<(), MergeE
         if let Err(e) = canonical.write_to_tar(&path, &mut data, &mut output) {
             return Err(entry_write_error(&output, blob, &path, e));
         }
+        // `mksquashfs` keeps the extended attributes of every file.
+        memory_bytes += canonical.pax_memory();
         emitted.insert(path.clone());
         write_deferred_links(&mut output, blob, &mut deferred, &mut emitted, path)?;
     }
@@ -919,7 +1033,7 @@ fn entry_write_error<W: Write>(
     e: io::Error,
 ) -> MergeError {
     if output.get_ref().failed {
-        MergeError::Output(e)
+        output_error(e)
     } else {
         layer_error(blob, format!("cannot emit {}", path.display()), e)
     }
@@ -976,7 +1090,7 @@ fn emit_deferred<W: Write>(
         };
 
         let primary_link_path = group[primary_idx].link_path.clone();
-        let (file_canonical, data) = group[primary_idx].file_data.as_deref().unwrap();
+        let (file_canonical, data, _) = group[primary_idx].file_data.as_deref().unwrap();
         let regular_canonical = file_canonical.clone_as_regular();
         let mut reader = TrackedReader {
             inner: data.reader(),
@@ -986,7 +1100,7 @@ fn emit_deferred<W: Write>(
             return Err(if reader.failed {
                 temp_file_error(e)
             } else {
-                MergeError::Output(e)
+                output_error(e)
             });
         }
         emitted.insert(&primary_link_path);
@@ -1001,11 +1115,11 @@ fn emit_deferred<W: Write>(
             let base_canonical = promo
                 .file_data
                 .as_deref()
-                .map(|(c, _)| c)
+                .map(|(c, _, _)| c)
                 .unwrap_or(file_canonical);
             base_canonical
                 .write_hardlink_to_tar(&promo.link_path, &primary_link_path, output)
-                .map_err(MergeError::Output)?;
+                .map_err(output_error)?;
             emitted.insert(&promo.link_path);
         }
     }
@@ -1024,7 +1138,7 @@ fn emit_deferred<W: Write>(
         // an absolute one.
         hl.canonical
             .write_hardlink_to_tar(&hl.link_path, &hl.target_path, output)
-            .map_err(MergeError::Output)?;
+            .map_err(output_error)?;
         emitted.insert(&hl.link_path);
     }
 
@@ -1040,14 +1154,26 @@ fn emit_deferred<W: Write>(
 /// Only the tests use it. Production code goes through the streaming path
 /// via `write_for_spec`.
 #[cfg(test)]
-pub fn merge_layers_into<W: Write>(mut layers: Vec<LayerBlob>, sink: W) -> Result<(), MergeError> {
+pub fn merge_layers_into<W: Write>(layers: Vec<LayerBlob>, sink: W) -> Result<(), MergeError> {
+    merge_layers_with_limits(layers, sink, None, MAX_ENTRY_MEMORY_BYTES)
+}
+
+/// [`merge_layers_into`] with a size limit for the output and a limit for the memory of the
+/// entries.
+#[cfg(test)]
+pub fn merge_layers_with_limits<W: Write>(
+    mut layers: Vec<LayerBlob>,
+    sink: W,
+    max_image_bytes: Option<u64>,
+    entry_memory_limit: u64,
+) -> Result<(), MergeError> {
     layers.sort_by_key(|l| std::cmp::Reverse(l.index));
 
     let mut whiteout = WhiteoutTracker::default();
     let mut emitted = EmittedPathTracker::default();
     let mut hardlinks = HardLinkTracker::default();
 
-    let mut output = Builder::new(TrackedWriter::new(sink));
+    let mut output = Builder::new(TrackedWriter::with_limit(sink, max_image_bytes));
     output.mode(tar::HeaderMode::Complete);
 
     for blob in &layers {
@@ -1057,6 +1183,7 @@ pub fn merge_layers_into<W: Write>(mut layers: Vec<LayerBlob>, sink: W) -> Resul
             &mut emitted,
             &mut hardlinks,
             &mut output,
+            entry_memory_limit,
         )?;
     }
 
@@ -1079,6 +1206,8 @@ pub fn merge_layers_into<W: Write>(mut layers: Vec<LayerBlob>, sink: W) -> Resul
 /// or [`Error::DuplicateLayer`]: either would otherwise leave a layer
 /// unaccounted for while the delivery count still came out right.
 ///
+/// The merge fails with [`Error::ImageTooLarge`] once the stream has more than `max_image_bytes`.
+///
 /// `progress_tx`, if supplied, receives [`PackerProgress::LayerStarted`] and
 /// [`PackerProgress::LayerFinished`] events around each call to
 /// `process_layer`. Send failures are silently ignored.
@@ -1086,13 +1215,14 @@ pub fn merge_layers_into_streaming<W: Write>(
     receiver: std::sync::mpsc::Receiver<LayerItem>,
     total_layers: usize,
     sink: W,
+    max_image_bytes: Option<u64>,
     progress_tx: Option<&std::sync::mpsc::SyncSender<PackerProgress>>,
 ) -> Result<(), MergeError> {
     let mut whiteout = WhiteoutTracker::default();
     let mut emitted = EmittedPathTracker::default();
     let mut hardlinks = HardLinkTracker::default();
 
-    let mut output = Builder::new(TrackedWriter::new(sink));
+    let mut output = Builder::new(TrackedWriter::with_limit(sink, max_image_bytes));
     output.mode(tar::HeaderMode::Complete);
 
     // next_index is the layer we want to process next (counting down from
@@ -1143,6 +1273,7 @@ pub fn merge_layers_into_streaming<W: Write>(
                 &mut emitted,
                 &mut hardlinks,
                 &mut output,
+                MAX_ENTRY_MEMORY_BYTES,
             )?;
             if let Some(tx) = progress_tx {
                 let _ = tx.try_send(PackerProgress::LayerFinished(idx));
@@ -1166,11 +1297,11 @@ fn finish_output<W: Write>(
     mut output: Builder<TrackedWriter<W>>,
 ) -> Result<(), MergeError> {
     emit_deferred(hardlinks, emitted, &mut output)?;
-    output.finish().map_err(MergeError::Output)?;
+    output.finish().map_err(output_error)?;
     output
         .into_inner()
         .and_then(|mut sink| sink.flush())
-        .map_err(MergeError::Output)
+        .map_err(output_error)
 }
 
 /// Normalise a tar entry path by stripping any leading `./` or `/` prefix.
@@ -1218,7 +1349,7 @@ mod temp_file_tests {
     #[test]
     fn a_suppressed_file_that_cannot_be_read_back_is_not_an_output_failure() {
         let hardlinks = promotion_on_disk();
-        let (_, data) = &**hardlinks.promotions()[0].file_data.as_ref().unwrap();
+        let (_, data, _) = &**hardlinks.promotions()[0].file_data.as_ref().unwrap();
         data.disk_file().unwrap().set_len(0).unwrap();
         let mut output = Builder::new(TrackedWriter::new(Vec::new()));
         let result = emit_deferred(hardlinks, &mut EmittedPathTracker::default(), &mut output);
@@ -1262,6 +1393,7 @@ mod temp_file_tests {
             &mut EmittedPathTracker::default(),
             hardlinks,
             &mut Builder::new(TrackedWriter::new(Vec::new())),
+            MAX_ENTRY_MEMORY_BYTES,
         )
     }
 

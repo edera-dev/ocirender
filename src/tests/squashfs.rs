@@ -66,6 +66,7 @@ fn squashfs_binary_not_found_returns_error() {
         &out_path,
         Some(Path::new("/nonexistent/bin/mksquashfs")),
         None,
+        None,
     );
 
     assert!(
@@ -106,6 +107,7 @@ fn squashfs_nonzero_exit_returns_error_and_removes_output() {
         &out_path,
         Some(Path::new("/bin/false")),
         None,
+        None,
     );
 
     assert!(result.is_err(), "nonzero exit must return an error");
@@ -132,8 +134,14 @@ fn squashfs_nonzero_exit_includes_stderr_in_error() {
     drop(out);
 
     let (rx, total) = one_layer_channel();
-    let result =
-        crate::squashfs::write_squashfs_with_progress(rx, total, &out_path, Some(&script), None);
+    let result = crate::squashfs::write_squashfs_with_progress(
+        rx,
+        total,
+        &out_path,
+        Some(&script),
+        None,
+        None,
+    );
 
     match result {
         Err(e @ Error::Mksquashfs { .. }) => assert!(
@@ -169,7 +177,7 @@ fn squashfs_merge_error_surfaced_over_exit_status() {
     drop(tx);
 
     let result =
-        crate::squashfs::write_squashfs_with_progress(rx, 1, &out_path, Some(&script), None);
+        crate::squashfs::write_squashfs_with_progress(rx, 1, &out_path, Some(&script), None, None);
 
     let err = result.expect_err("the merge error must propagate");
     assert!(
@@ -212,7 +220,7 @@ fn squashfs_broken_pipe_on_early_stdin_close() {
     drop(tx);
 
     let result =
-        crate::squashfs::write_squashfs_with_progress(rx, 1, &out_path, Some(&script), None);
+        crate::squashfs::write_squashfs_with_progress(rx, 1, &out_path, Some(&script), None, None);
 
     // We expect an error — either from the broken pipe on the merge side or
     // from the nonzero exit on the mksquashfs side.  Either way it must not
@@ -239,8 +247,14 @@ fn squashfs_pre_existing_output_removed_before_spawn() {
     drop(out);
 
     let (rx, total) = one_layer_channel();
-    let _ =
-        crate::squashfs::write_squashfs_with_progress(rx, total, &out_path, Some(&script), None);
+    let _ = crate::squashfs::write_squashfs_with_progress(
+        rx,
+        total,
+        &out_path,
+        Some(&script),
+        None,
+        None,
+    );
 
     // Whether the overall result is Ok or Err, the stale file must not remain
     // with its original contents — write_squashfs removes it before spawning.

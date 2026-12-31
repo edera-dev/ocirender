@@ -44,7 +44,7 @@ fn streaming_merge(
     drop(tx);
 
     let mut out = Vec::new();
-    merge_layers_into_streaming(rx, total_layers, &mut out, None)?;
+    merge_layers_into_streaming(rx, total_layers, &mut out, None, None)?;
     Ok(out)
 }
 
@@ -223,7 +223,7 @@ fn streaming_channel_error_aborts_merge() {
     drop(tx);
 
     let mut out = Vec::new();
-    let result = merge_layers_into_streaming(rx, 1, &mut out, None);
+    let result = merge_layers_into_streaming(rx, 1, &mut out, None, None);
     match result {
         Err(MergeError::Input(Error::LayerSource(source))) => {
             assert_eq!(source.to_string(), "simulated download failure");
@@ -244,7 +244,7 @@ fn streaming_channel_error_after_good_layers_aborts_merge() {
     drop(tx);
 
     let mut out = Vec::new();
-    let result = merge_layers_into_streaming(rx, 3, &mut out, None);
+    let result = merge_layers_into_streaming(rx, 3, &mut out, None, None);
     assert!(result.is_err(), "merge must return an error");
 }
 
@@ -297,7 +297,7 @@ fn streaming_premature_channel_close_returns_error() {
     drop(tx); // Close after 1 of 3 declared layers.
 
     let mut out = Vec::new();
-    let result = merge_layers_into_streaming(rx, 3, &mut out, None);
+    let result = merge_layers_into_streaming(rx, 3, &mut out, None, None);
     assert!(
         matches!(
             result,
@@ -316,7 +316,7 @@ fn streaming_empty_channel_close_returns_error() {
     drop(_tx);
 
     let mut out = Vec::new();
-    let result = merge_layers_into_streaming(rx, 2, &mut out, None);
+    let result = merge_layers_into_streaming(rx, 2, &mut out, None, None);
     assert!(
         matches!(
             result,
@@ -343,7 +343,7 @@ fn convert_streaming_no_partial_file_on_layer_source_error() {
         let spec = ImageSpec::Tar {
             path: out_path.clone(),
         };
-        let result = crate::convert_streaming(layers, 1, spec).await;
+        let result = crate::convert_streaming(layers, 1, spec, None).await;
         assert!(
             matches!(&result, Err(Error::LayerSource(e)) if e.to_string() == "injection error"),
             "the stream's own error must be returned; got {result:?}"
@@ -368,7 +368,7 @@ fn convert_streaming_no_partial_file_on_premature_end() {
         let spec = ImageSpec::Tar {
             path: out_path.clone(),
         };
-        let result = crate::convert_streaming(layers, 2, spec).await;
+        let result = crate::convert_streaming(layers, 2, spec, None).await;
         assert!(
             matches!(
                 result,
@@ -400,7 +400,9 @@ async fn convert_streaming_merges_an_infallible_stream_in_any_order() {
         path: out.path().to_path_buf(),
     };
 
-    crate::convert_streaming(layers, 3, spec).await.unwrap();
+    crate::convert_streaming(layers, 3, spec, None)
+        .await
+        .unwrap();
 
     let merged = std::fs::read(out.path()).unwrap();
     assert_eq!(
@@ -430,6 +432,7 @@ async fn streaming_packer_tar_descending_order() {
         ImageSpec::Tar {
             path: out_path.clone(),
         },
+        None,
         None,
     );
 
@@ -461,6 +464,7 @@ async fn streaming_packer_tar_ascending_order() {
             path: out_path.clone(),
         },
         None,
+        None,
     );
 
     for i in [0usize, 1, 2] {
@@ -488,6 +492,7 @@ async fn streaming_packer_tar_no_partial_file_on_error() {
         ImageSpec::Tar {
             path: out_path.clone(),
         },
+        None,
         None,
     );
 
@@ -521,6 +526,7 @@ async fn streaming_packer_dir_produces_correct_content() {
         ImageSpec::Dir {
             path: out_path.clone(),
         },
+        None,
         None,
     );
 
@@ -565,6 +571,7 @@ async fn streaming_packer_progress_events_fired_for_all_layers() {
     let packer = StreamingPacker::new(
         layer_metas(3),
         ImageSpec::Tar { path: out_path },
+        None,
         Some(progress_tx),
     );
 
@@ -607,7 +614,12 @@ async fn streaming_packer_notify_error_causes_finish_to_fail() {
     let out_path = out.path().to_path_buf();
     drop(out);
 
-    let packer = StreamingPacker::new(layer_metas(2), ImageSpec::Tar { path: out_path }, None);
+    let packer = StreamingPacker::new(
+        layer_metas(2),
+        ImageSpec::Tar { path: out_path },
+        None,
+        None,
+    );
 
     packer.notify_error("injected download error").await;
     let result = packer.finish().await;
@@ -626,6 +638,7 @@ async fn streaming_packer_out_of_bounds_index_returns_error() {
     let packer = StreamingPacker::new(
         layer_metas(2), // indices 0 and 1 only
         ImageSpec::Tar { path: out_path },
+        None,
         None,
     );
 
@@ -658,6 +671,7 @@ async fn streaming_packer_applies_the_limit_of_a_layer_meta() {
         ImageSpec::Tar {
             path: out.path().to_path_buf(),
         },
+        None,
         None,
     );
     packer

@@ -33,6 +33,7 @@ pub fn write_dir_with_progress(
     receiver: mpsc::Receiver<LayerItem>,
     total_layers: usize,
     output_dir: &Path,
+    max_image_bytes: Option<u64>,
     progress_tx: Option<std::sync::mpsc::SyncSender<PackerProgress>>,
 ) -> Result<()> {
     std::fs::create_dir_all(output_dir).map_err(|e| Error::output(output_dir, e))?;
@@ -40,7 +41,13 @@ pub fn write_dir_with_progress(
     let (reader, writer) = UnixStream::pair().map_err(|e| Error::output(output_dir, e))?;
 
     let merge_handle = thread::spawn(move || {
-        merge_layers_into_streaming(receiver, total_layers, writer, progress_tx.as_ref())
+        merge_layers_into_streaming(
+            receiver,
+            total_layers,
+            writer,
+            max_image_bytes,
+            progress_tx.as_ref(),
+        )
     });
 
     // The IIFE captures the unpack result without an early return, ensuring

@@ -6,6 +6,7 @@ mod errors;
 pub(crate) mod helpers;
 mod image;
 mod integration;
+mod limits;
 mod per_layer;
 mod regression;
 mod squashfs;
