@@ -28,6 +28,14 @@ pub type DynArchive = Archive<Box<dyn Read + Send + 'static>>;
 /// can expand to more than any disk holds.
 pub const DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// The most bytes that the headers of one entry may have, 4 MiB.
+///
+/// The `tar` crate reads the extended headers of an entry (PAX records, GNU long names and sparse
+/// maps) into memory before it returns the entry, and a header can be as long as the layer. Go's
+/// `archive/tar` reads at most 1 MiB for each of the three kinds that one entry can have, so a
+/// layer that a Go runtime unpacks stays under this limit.
+pub(crate) const MAX_ENTRY_HEADER_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The bytes a layer may still produce. Clones share one count.
 ///
 /// The decompressed tar stream and the zeros that fill the holes of a sparse file both draw on
@@ -36,6 +44,10 @@ pub const DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub struct ByteBudget {
     remaining: Arc<AtomicU64>,
     limit: u64,
+    /// The position in the decompressed stream.
+    position: Arc<AtomicU64>,
+    /// Where the data of the last entry stops. Bytes after it belong to headers.
+    data_end: Arc<AtomicU64>,
 }
 
 impl ByteBudget {
@@ -43,7 +55,30 @@ impl ByteBudget {
         Self {
             remaining: Arc::new(AtomicU64::new(limit)),
             limit,
+            position: Arc::new(AtomicU64::new(0)),
+            data_end: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Say that the entry just read has `stored` bytes of data in the stream, which start at the
+    /// current position. What follows them counts as the headers of the next entry.
+    pub fn start_data(&self, stored: u64) {
+        let position = self.position.load(Ordering::Relaxed);
+        self.data_end
+            .store(position.saturating_add(stored), Ordering::Relaxed);
+    }
+
+    /// Move the position by `read` bytes, or fail once the headers of an entry pass their limit.
+    fn advance(&self, read: u64) -> io::Result<()> {
+        let position = self.position.fetch_add(read, Ordering::Relaxed) + read;
+        // The padding of the data, less than one block, counts as headers too.
+        let headers = position.saturating_sub(self.data_end.load(Ordering::Relaxed));
+        if headers > MAX_ENTRY_HEADER_BYTES {
+            return Err(io::Error::other(format!(
+                "the headers of an entry pass the limit of {MAX_ENTRY_HEADER_BYTES} bytes"
+            )));
+        }
+        Ok(())
     }
 
     /// Take `bytes` from the budget, or fail once the layer has produced more than its limit.
@@ -79,6 +114,7 @@ impl<R: Read> Read for LimitedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
         self.budget.charge(read as u64)?;
+        self.budget.advance(read as u64)?;
         Ok(read)
     }
 }
@@ -97,7 +133,8 @@ impl<R: Read> Read for LimitedReader<R> {
 ///
 /// With `max_decompressed_bytes` set, reading fails once the decompressed tar stream passes
 /// that many bytes. The returned budget also counts the zeros of the holes of a sparse file,
-/// which the caller charges as it expands them.
+/// which the caller charges as it expands them. The caller also tells the budget how much data
+/// each entry has, because reading fails once the headers of one entry pass 4 MiB.
 ///
 /// Returns an error if the blob cannot be opened or if `media_type` is not
 /// a recognised format (an `Unsupported` error naming the media type).
@@ -116,6 +153,8 @@ pub fn open_layer(
         }
         t if t.ends_with("+zstd") => Box::new(zstd::stream::read::Decoder::new(buf)?),
         t if t.ends_with("+bzip2") => Box::new(bzip2::read::BzDecoder::new(buf)),
+        // TODO(ENG-453): give the decoder a memory limit. The layer selects the size of the
+        // dictionary, which the decoder keeps in memory.
         t if t.ends_with("+xz") || t.ends_with("+lzma") => Box::new(xz2::read::XzDecoder::new(buf)),
         "application/vnd.oci.image.layer.v1.tar" => Box::new(buf),
         other => {
@@ -126,13 +165,10 @@ pub fn open_layer(
         }
     };
     let budget = ByteBudget::new(max_decompressed_bytes.unwrap_or(u64::MAX));
-    let reader: Box<dyn Read + Send + 'static> = match max_decompressed_bytes {
-        Some(_) => Box::new(LimitedReader {
-            inner: reader,
-            budget: budget.clone(),
-        }),
-        None => reader,
-    };
+    let reader: Box<dyn Read + Send + 'static> = Box::new(LimitedReader {
+        inner: reader,
+        budget: budget.clone(),
+    });
     let mut archive = Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);

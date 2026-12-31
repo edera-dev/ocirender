@@ -162,9 +162,13 @@ impl PaxSparse {
     }
 }
 
+/// The most bytes that a format 1.0 sparse map may have, because it is read into memory.
+const MAX_DATA_MAP_BYTES: u64 = 1024 * 1024;
+
 /// Read a format 1.0 sparse map off the front of an entry's data: the chunk
 /// count, then each chunk's offset and length, every number in decimal and
-/// newline-terminated, the whole map zero-padded to a 512-byte boundary.
+/// newline-terminated, the whole map zero-padded to a 512-byte boundary. Go's `archive/tar`
+/// limits the map to 1 MiB too.
 fn read_data_map<R: Read>(data: &mut R) -> io::Result<Vec<(u64, u64)>> {
     let mut consumed = 0u64;
     let mut next_number = || -> io::Result<u64> {
@@ -174,6 +178,11 @@ fn read_data_map<R: Read>(data: &mut R) -> io::Result<Vec<(u64, u64)>> {
             data.read_exact(&mut byte)
                 .map_err(|e| io::Error::new(e.kind(), format!("PAX sparse map ends early: {e}")))?;
             consumed += 1;
+            if consumed > MAX_DATA_MAP_BYTES {
+                return Err(malformed(format!(
+                    "PAX sparse map passes the limit of {MAX_DATA_MAP_BYTES} bytes"
+                )));
+            }
             match byte[0] {
                 b'\n' => return parse_decimal(&digits),
                 b if digits.len() < 20 => digits.push(b),

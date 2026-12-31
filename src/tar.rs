@@ -24,12 +24,19 @@ pub fn write_tar_with_progress(
     receiver: mpsc::Receiver<LayerItem>,
     total_layers: usize,
     output: &Path,
+    max_image_bytes: Option<u64>,
     progress_tx: Option<std::sync::mpsc::SyncSender<PackerProgress>>,
 ) -> Result<()> {
     let file = std::fs::File::create(output).map_err(|e| Error::output(output, e))?;
 
-    let result = merge_layers_into_streaming(receiver, total_layers, file, progress_tx.as_ref())
-        .map_err(|e| e.into_error(output));
+    let result = merge_layers_into_streaming(
+        receiver,
+        total_layers,
+        file,
+        max_image_bytes,
+        progress_tx.as_ref(),
+    )
+    .map_err(|e| e.into_error(output));
 
     if result.is_err() {
         let _ = std::fs::remove_file(output);

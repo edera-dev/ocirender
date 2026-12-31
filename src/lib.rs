@@ -8,6 +8,10 @@
 //! that may need them. Past 64 MiB, these go to anonymous temporary files next
 //! to the layer blobs, or in the system temporary directory.
 //!
+//! A layer is untrusted input, so a conversion fails when a path has more than 4096 bytes, when
+//! the headers of one entry have more than 4 MiB, or when the paths and headers of all entries
+//! need more than 1 GiB of memory.
+//!
 //! # Concepts
 //!
 //! An OCI image is a stack of compressed tar archives (layers). Converting an
@@ -56,6 +60,10 @@ pub use error::{BoxError, Error, Result};
 use futures_core::Stream;
 pub use image::LayerBlob;
 pub use layers::DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES;
+
+/// The size that the command-line tool and [`convert`] allow a merged image, 256 GiB. The limit
+/// for one layer doesn't limit an image, because an image can have any number of layers.
+pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 
 /// One layer delivered to the merge, or the caller's failure to deliver one.
 pub(crate) type LayerItem = Result<LayerBlob, BoxError>;
@@ -223,6 +231,7 @@ fn write_for_spec(
     receiver: std::sync::mpsc::Receiver<LayerItem>,
     total_layers: usize,
     spec: ImageSpec,
+    max_image_bytes: Option<u64>,
     progress_tx: Option<std::sync::mpsc::SyncSender<PackerProgress>>,
 ) -> Result<()> {
     match spec {
@@ -231,14 +240,23 @@ fn write_for_spec(
             total_layers,
             &path,
             binpath.as_deref(),
+            max_image_bytes,
             progress_tx,
         ),
-        ImageSpec::Tar { path } => {
-            tar::write_tar_with_progress(receiver, total_layers, &path, progress_tx)
-        }
-        ImageSpec::Dir { path } => {
-            dir::write_dir_with_progress(receiver, total_layers, &path, progress_tx)
-        }
+        ImageSpec::Tar { path } => tar::write_tar_with_progress(
+            receiver,
+            total_layers,
+            &path,
+            max_image_bytes,
+            progress_tx,
+        ),
+        ImageSpec::Dir { path } => dir::write_dir_with_progress(
+            receiver,
+            total_layers,
+            &path,
+            max_image_bytes,
+            progress_tx,
+        ),
     }
 }
 
@@ -248,12 +266,13 @@ fn write_for_spec(
 /// `spec`.
 ///
 /// All layers are resolved from disk before conversion begins. For concurrent
-/// download-and-convert workflows, use [`StreamingPacker`] instead.
+/// download-and-convert workflows, use [`StreamingPacker`] instead. An image of more than
+/// [`DEFAULT_MAX_IMAGE_BYTES`] fails with [`Error::ImageTooLarge`].
 pub async fn convert(image_dir: &Path, spec: ImageSpec) -> Result<()> {
     let image_dir = image_dir.to_path_buf();
     join(tokio::task::spawn_blocking(move || {
         let (rx, total) = layers_from_image_dir(&image_dir)?;
-        write_for_spec(rx, total, spec, None)
+        write_for_spec(rx, total, spec, Some(DEFAULT_MAX_IMAGE_BYTES), None)
     }))
     .await
 }
@@ -366,7 +385,8 @@ pub async fn convert_layer_tar(layer: LayerBlob, output_tar: &Path) -> Result<()
 /// comes (see [`StreamingPacker`] on choosing a download order). An `Err` item
 /// is the caller failing to supply a layer: it aborts the conversion with
 /// [`Error::LayerSource`], which carries it as its source. A stream that ends
-/// early fails with [`Error::MissingLayers`]. On failure a partial tar or
+/// early fails with [`Error::MissingLayers`]. `max_image_bytes` is the limit that
+/// [`StreamingPacker::new`] describes. On failure a partial tar or
 /// squashfs output is removed; a partially populated directory is left in
 /// place for the caller to clean up.
 ///
@@ -386,10 +406,15 @@ pub async fn convert_layer_tar(layer: LayerBlob, output_tar: &Path) -> Result<()
 /// });
 /// let layers = tokio_stream::wrappers::ReceiverStream::new(rx);
 /// let spec = ImageSpec::Tar { path: "image.tar".into() };
-/// ocirender::convert_streaming(layers, total, spec).await
+/// ocirender::convert_streaming(layers, total, spec, Some(ocirender::DEFAULT_MAX_IMAGE_BYTES)).await
 /// # }
 /// ```
-pub async fn convert_streaming<S, E>(layers: S, total_layers: usize, spec: ImageSpec) -> Result<()>
+pub async fn convert_streaming<S, E>(
+    layers: S,
+    total_layers: usize,
+    spec: ImageSpec,
+    max_image_bytes: Option<u64>,
+) -> Result<()>
 where
     S: Stream<Item = Result<LayerBlob, E>> + Send + 'static,
     E: Into<BoxError> + 'static,
@@ -397,7 +422,7 @@ where
     let (std_tx, std_rx) = std::sync::mpsc::channel();
     tokio::spawn(relay_stream(layers, std_tx));
     join(tokio::task::spawn_blocking(move || {
-        write_for_spec(std_rx, total_layers, spec, None)
+        write_for_spec(std_rx, total_layers, spec, max_image_bytes, None)
     }))
     .await
 }
@@ -451,6 +476,7 @@ where
 /// let packer = StreamingPacker::new(
 ///     metas,
 ///     ImageSpec::Squashfs { path: "out.squashfs".into(), binpath: None },
+///     Some(ocirender::DEFAULT_MAX_IMAGE_BYTES),
 ///     None,
 /// );
 ///
@@ -481,6 +507,11 @@ impl StreamingPacker {
     /// `mksquashfs` for [`ImageSpec::Squashfs`]) is spawned at construction
     /// time. `layer_metas` must contain one entry per layer in manifest order.
     ///
+    /// `max_image_bytes` limits the merged image, as the size of its tar stream.
+    /// [`finish`] fails with [`Error::ImageTooLarge`] once the image has more.
+    /// `None` sets no limit. The temporary files of the merge can use as much disk space again,
+    /// plus the files that the layer being read replaces or removes.
+    ///
     /// `progress_tx`, if supplied, receives [`PackerProgress`] events from the
     /// merge engine as each layer is processed. The channel closes
     /// asynchronously after [`finish`] returns; drain with `recv().await` to
@@ -490,6 +521,7 @@ impl StreamingPacker {
     pub fn new(
         layer_metas: Vec<LayerMeta>,
         spec: ImageSpec,
+        max_image_bytes: Option<u64>,
         progress_tx: Option<tokio::sync::mpsc::Sender<PackerProgress>>,
     ) -> Self {
         let total = layer_metas.len();
@@ -504,7 +536,7 @@ impl StreamingPacker {
         };
 
         let task = tokio::task::spawn_blocking(move || {
-            write_for_spec(std_rx, total, spec, std_progress_tx)
+            write_for_spec(std_rx, total, spec, max_image_bytes, std_progress_tx)
         });
 
         StreamingPacker {

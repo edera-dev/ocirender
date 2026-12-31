@@ -719,7 +719,7 @@ fn regress_hardlink_target_spelling_breaks_dir_output() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(blob(layer, 0))).unwrap();
         drop(tx);
-        crate::dir::write_dir_with_progress(rx, 1, out.path(), None)
+        crate::dir::write_dir_with_progress(rx, 1, out.path(), None, None)
             .unwrap_or_else(|e| panic!("dir output for target {spelling:?} failed: {e:#}"));
         let target = fs::metadata(out.path().join("usr/share/foo")).unwrap();
         let link = fs::metadata(out.path().join("usr/share/bar")).unwrap();

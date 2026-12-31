@@ -29,6 +29,56 @@ use std::{
 
 use crate::canonical::CanonicalTarHeader;
 
+// ─── Memory of the records ───────────────────────────────────────────────────
+
+/// The most memory that a merge, or the conversion of one layer, keeps for its entries, 1 GiB.
+///
+/// This covers paths, headers and PAX records. An entry without data compresses to a few bytes,
+/// so the size of a layer doesn't limit them.
+pub(crate) const MAX_ENTRY_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The memory that a hash table uses for each item of type `T`, at most.
+///
+/// A table that has just doubled is under half full, and it exists next to the old one while the
+/// items move.
+const fn table_memory<T>() -> u64 {
+    4 * (size_of::<T>() as u64 + 1)
+}
+
+/// The memory that a string of `len` bytes uses outside of its owner.
+fn heap_memory(len: usize) -> u64 {
+    const ALLOCATION_OVERHEAD: u64 = 32;
+    len as u64 + ALLOCATION_OVERHEAD
+}
+
+/// The memory that `path` uses in a set of paths.
+pub fn path_memory(path: &Path) -> u64 {
+    table_memory::<PathBuf>() + heap_memory(path.as_os_str().len())
+}
+
+/// Memory that a record holds. It leaves the count when the record is dropped.
+#[derive(Debug)]
+pub struct HeldMemory {
+    bytes: u64,
+    in_use: Arc<AtomicU64>,
+}
+
+impl HeldMemory {
+    fn new(bytes: u64, in_use: &Arc<AtomicU64>) -> Self {
+        in_use.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            bytes,
+            in_use: Arc::clone(in_use),
+        }
+    }
+}
+
+impl Drop for HeldMemory {
+    fn drop(&mut self) {
+        self.in_use.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 // ─── WhiteoutTracker ─────────────────────────────────────────────────────────
 
 /// The suppression state recorded at a trie node.
@@ -66,9 +116,15 @@ struct WhiteoutNode {
 #[derive(Debug, Default)]
 pub struct WhiteoutTracker {
     root: WhiteoutNode,
+    memory_bytes: u64,
 }
 
 impl WhiteoutTracker {
+    /// The memory that the trie uses, at most.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
     /// Record a simple whiteout for `path`, declared in `layer_index`.
     ///
     /// Suppresses exactly `path` in all layers older than `layer_index`.
@@ -131,7 +187,14 @@ impl WhiteoutTracker {
         let components = normal_components(path);
         let mut node = &mut self.root;
         for comp in &components {
-            node = node.children.entry(comp.clone()).or_default();
+            node = match node.children.entry(comp.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    self.memory_bytes +=
+                        table_memory::<(OsString, WhiteoutNode)>() + heap_memory(comp.len());
+                    entry.insert(WhiteoutNode::default())
+                }
+            };
         }
         node
     }
@@ -161,17 +224,40 @@ fn normal_components(path: &Path) -> Vec<OsString> {
 /// an older layer is skipped, implementing the "newest version wins" rule
 /// without requiring explicit overwrite logic.
 #[derive(Debug, Default)]
-pub struct EmittedPathTracker(HashSet<PathBuf>);
+pub struct EmittedPathTracker {
+    paths: HashSet<PathBuf>,
+    memory_bytes: u64,
+}
 
 impl EmittedPathTracker {
     /// Mark `path` as emitted.
     pub fn insert(&mut self, path: &Path) {
-        self.0.insert(path.to_path_buf());
+        if self.paths.insert(path.to_path_buf()) {
+            self.memory_bytes += path_memory(path);
+        }
+    }
+
+    /// Count the memory that the consumer of the output keeps for an entry with the header
+    /// `canonical`.
+    ///
+    /// `mksquashfs` keeps the extended attributes of every file, and the directory output keeps
+    /// the whole header of every directory until the end.
+    pub fn count_header(&mut self, canonical: &CanonicalTarHeader) {
+        self.memory_bytes += canonical.pax_memory();
+        if canonical.entry_type().is_dir() {
+            // The buffer of the records grows by doubling, so it can be twice their size.
+            self.memory_bytes += canonical.pax_memory() + 2 * size_of::<tar::Header>() as u64;
+        }
+    }
+
+    /// The memory that the emitted entries use, at most.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
     }
 
     /// Return `true` if `path` has already been emitted.
     pub fn contains(&self, path: &Path) -> bool {
-        self.0.contains(path)
+        self.paths.contains(path)
     }
 }
 
@@ -376,6 +462,9 @@ fn fill(data: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
 
 // ─── HardLinkTracker ─────────────────────────────────────────────────────────
 
+/// The header and the contents of a suppressed regular file, and the memory of the header.
+pub type SuppressedEntry = (CanonicalTarHeader, SuppressedFile, HeldMemory);
+
 /// A deferred hardlink whose target is expected to appear in the output.
 ///
 /// Emitted after all layers are processed, once the target path can be
@@ -419,7 +508,7 @@ pub struct PromotionEntry {
     /// Header and file bytes from the suppressed regular file. `None` until
     /// the suppressed file's content is encountered and attached via
     /// [`HardLinkTracker::note_suppressed_file`].
-    pub file_data: Option<Arc<(CanonicalTarHeader, SuppressedFile)>>,
+    pub file_data: Option<Arc<SuppressedEntry>>,
 }
 
 /// What the merge does with a hard link at the end.
@@ -445,6 +534,9 @@ impl PendingLink {
     }
 }
 
+/// The record of a link path: its place in the output order, the link, and the memory of both.
+type LinkRecord = (u64, PendingLink, HeldMemory);
+
 /// Tracks deferred hardlinks and hardlink promotions across the layer merge.
 ///
 /// Because layers are processed newest-first, a hardlink's target may not
@@ -465,7 +557,7 @@ impl PendingLink {
 #[derive(Debug)]
 pub struct HardLinkTracker {
     /// The record of each link path, with its place in the output order.
-    links: HashMap<PathBuf, (u64, PendingLink)>,
+    links: HashMap<PathBuf, LinkRecord>,
     /// The place in the output order that the next new record gets.
     next_order: u64,
     /// Content buffered from suppressed regular files during the current
@@ -474,11 +566,13 @@ pub struct HardLinkTracker {
     /// data to a promotion immediately when the regular file and its hardlink
     /// appear in the same layer tar. Cleared by
     /// [`end_layer`](HardLinkTracker::end_layer).
-    suppressed_content: HashMap<PathBuf, Arc<(CanonicalTarHeader, SuppressedFile)>>,
+    suppressed_content: HashMap<PathBuf, Arc<SuppressedEntry>>,
     /// The bytes of memory that the contents of all suppressed files hold.
     memory_in_use: Arc<AtomicU64>,
     /// The most that `memory_in_use` may reach.
     memory_limit: u64,
+    /// The bytes of memory that everything but these contents holds.
+    record_memory: Arc<AtomicU64>,
     /// Where the suppressed files of the current layer go when they don't fit in memory.
     spill: Option<SpillFile>,
     /// The contents on disk that a promotion of an earlier layer still needs.
@@ -501,8 +595,10 @@ impl HardLinkTracker {
         link_path: PathBuf,
         target_path: PathBuf,
         layer_index: usize,
-        canonical: CanonicalTarHeader,
+        mut canonical: CanonicalTarHeader,
     ) {
+        // A hard link is written without the PAX records of its entry.
+        canonical.pax_extensions = Vec::new();
         self.insert(
             link_path.clone(),
             PendingLink::Deferred(Box::new(HardLinkEntry {
@@ -521,17 +617,31 @@ impl HardLinkTracker {
     /// target moves to the end, because that target can come after the old
     /// place.
     fn insert(&mut self, link_path: PathBuf, link: PendingLink) {
+        // The entry exists up to three times while `drain_sorted` moves the links into vectors
+        // that grow, and the merge copies each path once more to emit it.
+        let entry_bytes = match &link {
+            PendingLink::Deferred(_) => size_of::<HardLinkEntry>(),
+            PendingLink::Promotion(_) => size_of::<PromotionEntry>(),
+        };
+        let memory = HeldMemory::new(
+            table_memory::<(PathBuf, LinkRecord)>()
+                + 3 * entry_bytes as u64
+                + 2 * heap_memory(link_path.as_os_str().len())
+                + 2 * heap_memory(link.target_path().as_os_str().len()),
+            &self.record_memory,
+        );
         match self.links.entry(link_path) {
             Entry::Occupied(mut entry) => {
-                let (order, old) = entry.get_mut();
+                let (order, old, old_memory) = entry.get_mut();
                 if old.target_path() != link.target_path() {
                     *order = self.next_order;
                     self.next_order += 1;
                 }
                 *old = link;
+                *old_memory = memory;
             }
             Entry::Vacant(entry) => {
-                entry.insert((self.next_order, link));
+                entry.insert((self.next_order, link, memory));
                 self.next_order += 1;
             }
         }
@@ -539,10 +649,12 @@ impl HardLinkTracker {
 
     /// The promotions that are pending, in no particular order.
     fn pending_promotions(&mut self) -> impl Iterator<Item = &mut PromotionEntry> {
-        self.links.values_mut().filter_map(|(_, link)| match link {
-            PendingLink::Promotion(promo) => Some(promo),
-            PendingLink::Deferred(_) => None,
-        })
+        self.links
+            .values_mut()
+            .filter_map(|(_, link, _)| match link {
+                PendingLink::Promotion(promo) => Some(promo),
+                PendingLink::Deferred(_) => None,
+            })
     }
 
     /// A tracker whose suppressed files hold at most `memory_limit` bytes of memory.
@@ -553,9 +665,21 @@ impl HardLinkTracker {
             suppressed_content: HashMap::new(),
             memory_in_use: Arc::new(AtomicU64::new(0)),
             memory_limit,
+            record_memory: Arc::new(AtomicU64::new(0)),
             spill: None,
             kept: None,
         }
+    }
+
+    /// The memory that the links and the headers of suppressed files use, at most. The contents
+    /// of suppressed files have a limit of their own.
+    pub fn record_memory_bytes(&self) -> u64 {
+        self.record_memory.load(Ordering::Relaxed)
+    }
+
+    /// The bytes on disk that promotions of earlier layers wait for.
+    pub fn kept_bytes(&self) -> u64 {
+        self.kept.as_ref().map_or(0, |kept| kept.end)
     }
 
     /// The bytes of memory that the contents of suppressed files hold now.
@@ -652,7 +776,16 @@ impl HardLinkTracker {
         canonical: CanonicalTarHeader,
         data: SuppressedFile,
     ) {
-        let file_data = Arc::new((canonical, data));
+        let memory = HeldMemory::new(
+            table_memory::<(PathBuf, Arc<SuppressedEntry>)>()
+                + size_of::<SuppressedEntry>() as u64
+                + heap_memory(path.as_os_str().len())
+                + canonical.pax_memory(),
+            &self.record_memory,
+        );
+        let file_data = Arc::new((canonical, data, memory));
+        // TODO(ENG-452): find the promotions by target. A layer that removes many files, with many
+        // hard links to them, takes a time that grows with the product of the two.
         for promo in self.pending_promotions() {
             if promo.target_path == path && promo.file_data.is_none() {
                 promo.file_data = Some(Arc::clone(&file_data));
@@ -707,8 +840,8 @@ impl HardLinkTracker {
             return Ok(());
         };
         // By offset in the layer's file, so that promotions that share contents still do.
-        let mut moved: HashMap<u64, Arc<(CanonicalTarHeader, SuppressedFile)>> = HashMap::new();
-        for (_, link) in self.links.values_mut() {
+        let mut moved: HashMap<u64, Arc<SuppressedEntry>> = HashMap::new();
+        for (_, link, _) in self.links.values_mut() {
             let PendingLink::Promotion(promo) = link else {
                 continue;
             };
@@ -730,7 +863,8 @@ impl HardLinkTracker {
                         storage: kept.append(&data.1)?,
                         memory_in_use: Arc::clone(&self.memory_in_use),
                     };
-                    let kept_data = Arc::new((data.0.clone(), file));
+                    let memory = HeldMemory::new(data.2.bytes, &self.record_memory);
+                    let kept_data = Arc::new((data.0.clone(), file, memory));
                     moved.insert(offset, Arc::clone(&kept_data));
                     kept_data
                 }
@@ -761,7 +895,7 @@ impl HardLinkTracker {
         let mut promotions: Vec<_> = self
             .links
             .values()
-            .filter_map(|(order, link)| match link {
+            .filter_map(|(order, link, _)| match link {
                 PendingLink::Promotion(promo) => Some((*order, promo)),
                 PendingLink::Deferred(_) => None,
             })
@@ -779,10 +913,10 @@ impl HardLinkTracker {
     /// before the hardlink referencing it is processed.
     pub fn drain_sorted(self) -> (Vec<HardLinkEntry>, Vec<PromotionEntry>) {
         let mut links: Vec<_> = self.links.into_values().collect();
-        links.sort_by_key(|(order, link)| (link.layer_index(), *order));
+        links.sort_by_key(|(order, link, _)| (link.layer_index(), *order));
         let mut deferred = Vec::new();
         let mut promotions = Vec::new();
-        for (_, link) in links {
+        for (_, link, _) in links {
             match link {
                 PendingLink::Deferred(entry) => deferred.push(*entry),
                 PendingLink::Promotion(entry) => promotions.push(entry),

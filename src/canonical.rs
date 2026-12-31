@@ -264,6 +264,14 @@ impl CanonicalTarHeader {
         self.header.path()
     }
 
+    /// The bytes of memory that the PAX records hold.
+    pub fn pax_memory(&self) -> u64 {
+        self.pax_extensions
+            .iter()
+            .map(|(k, v)| (size_of::<(String, Vec<u8>)>() + k.len() + v.len()) as u64)
+            .sum()
+    }
+
     /// Return the entry type (regular file, directory, symlink, hardlink, etc.).
     pub fn entry_type(&self) -> EntryType {
         self.header.entry_type()
